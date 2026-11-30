@@ -11,10 +11,22 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 import numpy as np
 from video_localizer import local_audio
-from video_localizer.common import file_hash
+from video_localizer.common import WorkflowError, file_hash
 
 
 class ContinuousNarrationTest(unittest.TestCase):
+    def test_tempo_requires_evidence_and_rejects_extremes_without_clamping(self):
+        for factor in (.1, 10):
+            with self.subTest(factor=factor), self.assertRaisesRegex(WorkflowError, 'local mixer range'):
+                local_audio.narration_tempo({'id': 'line', 'tempo': {'factor': factor, 'evidence': 'anchor'}}, 1, 1)
+        with self.assertRaisesRegex(WorkflowError, 'local mixer range'):
+            local_audio.narration_tempo({'id': 'line'}, 10, 1)
+        with self.assertRaisesRegex(WorkflowError, 'requires evidence'):
+            local_audio.narration_tempo({'id': 'line', 'tempo': {'factor': .8, 'evidence': ' '}}, 1, 2)
+        speed, timing = local_audio.narration_tempo({'id': 'line'}, 1, 2)
+        self.assertEqual(speed, 1)
+        self.assertEqual(timing['selection'], 'unchanged')
+
     def test_fades_are_outside_source_removal_and_preserve_long_gaps(self):
         rate = 1000
         original = np.full((2000, 2), .4, dtype=np.float32)
@@ -194,6 +206,56 @@ class ContinuousNarrationTest(unittest.TestCase):
             self.assertIn('loudnorm', filters[0])
             self.assertNotIn('loudnorm', filters[1])
             self.assertEqual(provenance['lines'][1]['speech_balance']['level_profile_issues_after'], [])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+    def test_real_mix_speeds_up_and_slows_down_only_narration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary)
+            (run/'inputs').mkdir()
+            (run/'analysis').mkdir()
+            source = run/'inputs/source.mp4'
+            source.write_bytes(b'fixture source')
+            original, bed, voice = (run/'inputs'/name for name in ('original.wav', 'bed.wav', 'voice.wav'))
+            rate = 48000
+            voice_duration = 1.27
+            voice_time = np.arange(round(rate * voice_duration)) / rate
+            signal = np.repeat((.1 * np.sin(2*np.pi*440*voice_time))[:, None], 2, axis=1)
+            local_audio.save(voice, signal, rate)
+            local_audio.save(original, np.full((rate*3, 2), .2), rate)
+            local_audio.save(bed, np.full((rate*3, 2), .1), rate)
+            lines = [
+                {'id': 'first', 'start': 0, 'end': 1.08, 'target_text': 'first'},
+                {'id': 'second', 'start': 1.08, 'end': 2.88, 'target_text': 'second',
+                 'source_removal': {'start': 1.24, 'end': 2.60, 'evidence': 'Fixture source speech without adjacent gaps'},
+                 'tempo': {'factor': .8, 'evidence': 'Fixture scene cue after 1.59 seconds of narration'}},
+            ]
+            for line in lines:
+                line['voice'] = {'path': 'inputs/voice.wav', 'sha256': file_hash(voice)}
+            plan = {'source_sha256': file_hash(source),
+                    'background': {'path': 'inputs/bed.wav', 'sha256': file_hash(bed)}, 'lines': lines}
+            (run/'inputs/narration-plan.json').write_text(json.dumps(plan))
+            speech = [lines[0], {**lines[1], 'start': 1.24, 'end': 2.60}]
+            (run/'analysis/inventory.json').write_text(json.dumps({'speech_segments': speech}))
+            with patch.object(local_audio, 'source_track', return_value=original), \
+                 patch.object(local_audio.workflow, 'source_path', return_value=source), \
+                 patch.object(local_audio.captions, 'validate_spoken_copy'):
+                result = local_audio.mix.__wrapped__(run)
+            provenance = json.loads((run/result['path']).with_name('provenance.json').read_text())
+            self.assertEqual(provenance['music_time_scale'], 1)
+            self.assertEqual(provenance['source_removal_windows_samples'][-1], [round(rate*1.24), round(rate*2.60)])
+            samples, _ = local_audio.pcm(run/result['path'])
+            self.assertEqual(len(samples), rate*3)
+            for record, factor in zip(provenance['lines'], (1.27, .8), strict=True):
+                with self.subTest(factor=factor):
+                    self.assertAlmostEqual(record['atempo'], factor)
+                    timing = record['tempo_fit']
+                    self.assertAlmostEqual(timing['trimmed_seconds'], voice_duration)
+                    self.assertAlmostEqual(timing['rendered_seconds'], voice_duration/factor, delta=.045)
+                    self.assertLess(timing['rendered_seconds'], record['end']-record['start'])
+                    aligned, aligned_rate = local_audio.pcm(run/record['aligned']['path'])
+                    frequency = np.argmax(np.abs(np.fft.rfft(aligned[:, 0]))) * aligned_rate / len(aligned)
+                    self.assertAlmostEqual(frequency, 440, delta=3)
+            self.assertEqual(provenance['lines'][1]['tempo_fit']['evidence'], lines[1]['tempo']['evidence'])
 
 
 if __name__=='__main__':unittest.main()

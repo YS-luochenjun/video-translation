@@ -305,6 +305,26 @@ def balance_voice(bed, voice, rate, profile=None):
                             'measurement': 'Active 50ms voice blocks; stem-component RMS dBFS; quiet background can be intentional and does not establish music loss.'}
 
 
+def narration_tempo(line, duration, available):
+    required = duration / available
+    if 'tempo' in line:
+        tempo = line['tempo']
+        require(isinstance(tempo, dict) and isinstance(tempo.get('evidence'), str) and tempo['evidence'].strip(),
+                'Explicit narration tempo requires evidence for the target timing')
+        speed = require_number(tempo.get('factor'), 'Narration tempo factor')
+        selection = 'explicit'
+        evidence = tempo['evidence']
+    else:
+        speed = max(1., required)
+        selection = 'fit_window' if required > 1 else 'unchanged'
+        evidence = None
+    require(.5 <= speed <= 2.,
+            f"Narration {line['id']} requests {speed:.3g}x outside the 0.5x–2.0x local mixer range; "
+            "check the timing window, pauses and translation, or revise the voice take")
+    return speed, {'selection': selection, 'evidence': evidence, 'trimmed_seconds': duration,
+                   'available_seconds': available, 'ratio_to_fill_window': required}
+
+
 @guarded
 def mix(run):
     plan=read_json(run/'inputs/narration-plan.json')
@@ -391,14 +411,14 @@ def mix(run):
         voice_offset=require_number(line.get('voice_offset_seconds',0),'Narration voice offset',minimum=0,maximum=.35)
         duration=(last-first)/vrate;available=line['end']-line['start']-.08-voice_offset
         require(available>0,'Narration offset leaves no source window')
-        speed=max(1,duration/available)
-        require(speed<=1.65,'Voice exceeds source window; shorten or revise the voice take')
+        speed,tempo_fit=narration_tempo(line,duration,available)
         ready=directory/f'line-{i:02d}-aligned.wav'
         profile = line.get('level_profile')
         audio_filter = f'atempo={speed}' if profile is not None else f'atempo={speed},loudnorm=I=-16:LRA=7:TP=-2'
         media.ffmpeg(['-i',trimmed,'-af',audio_filter,
                       '-ar',rate,'-ac','2','-c:a','pcm_s16le',ready])
-        data,_=pcm(ready)
+        data,aligned_rate=pcm(ready)
+        tempo_fit['rendered_seconds']=len(data)/aligned_rate
         voice_gain_db=require_number(line.get('voice_gain_db',0),'Narration voice gain',minimum=-6,maximum=6)
         data*=10**(voice_gain_db/20)
         start=round(line['start']*rate);end=min(len(source),round(line['end']*rate))
@@ -410,7 +430,7 @@ def mix(run):
         active_voice = np.max(np.abs(speech), axis=1) > .002
         minimum_gain = float(np.min(envelope[active_voice])) if np.any(active_voice) else 1.
         records.append({'id':line['id'],'start':line['start'],'end':line['end'],'target_text':line['target_text'],
-                        'voice':line['voice'],'trim_seconds':[first/vrate,last/vrate],'atempo':speed,
+                        'voice':line['voice'],'trim_seconds':[first/vrate,last/vrate],'atempo':speed,'tempo_fit':tempo_fit,
                         'aligned':{'path':ready.relative_to(run).as_posix(),'sha256':file_hash(ready)},'voice_gain_db':voice_gain_db,'voice_offset_seconds':voice_offset,
                         'window_peak_gain':1.,'voice_minimum_limiter_gain':minimum_gain,
                         'voice_limited_seconds':float(np.count_nonzero(active_voice & (envelope < .999))/rate),
