@@ -23,7 +23,7 @@ class VideoUploadMetadataTests(unittest.TestCase):
     def test_title_and_english_tags_preserve_all_designers(self):
         result = self.metadata(fixtures.CODE + '-2')
         self.assertEqual(result['display_name'], f'es GAME 07 D288+D299 {fixtures.CODE}-2')
-        self.assertEqual(result['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative'])
+        self.assertEqual(result['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative', '07', 'D288', 'D299'])
 
     def test_explicit_case_title_marker_changes_only_the_title(self):
         marker = '在视频标题上标注文字”私“'
@@ -33,7 +33,7 @@ class VideoUploadMetadataTests(unittest.TestCase):
             'source_quote': marker, 'content_version': 'verified-version'}
         result = self.metadata()
         self.assertEqual(result['display_name'], f'es GAME 07 D288+D299 {fixtures.CODE} 私')
-        self.assertEqual(result['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative'])
+        self.assertEqual(result['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative', '07', 'D288', 'D299'])
         self.record['content_version'] = 'new-version'
         with self.assertRaises(WorkflowError):
             self.metadata()
@@ -46,13 +46,29 @@ class VideoUploadMetadataTests(unittest.TestCase):
         self.assertIn('derivative', result['tags'])
         self.spec['material_metadata']['designer_did_map'] = {'user-one': 'D288', 'user-two': 'D299'}
         self.assertIn(' D288+D299 ', self.metadata()['display_name'])
+        self.assertEqual(self.metadata()['tags'][-3:], ['07', 'D288', 'D299'])
         self.spec['material_metadata']['designer_did_map']['user-one'] = 'user-one'
         self.assertNotIn('user-one', self.metadata()['display_name'])
+        self.assertEqual(self.metadata()['tags'][-2:], ['07', 'D299'])
+
+    def test_identity_tags_use_requesters_and_selected_designers_only(self):
+        self.record['snapshot'] = {'row': {'requesterIds': ['operator-one', 'operator-two']}}
+        self.attribution = {'designer_ids': ['designer-one'], 'creation_type': 'derivative'}
+        self.spec['material_metadata'].update(
+            requester_pid_map={'operator-one': '007', 'operator-two': 'P12', 'other': 'P99'},
+            designer_did_map={'designer-one': 'D288', 'developer': 'D999'})
+        self.assertEqual(self.metadata()['tags'],
+                         ['es', 'Candy Crush', fixtures.CODE, 'derivative', '007', 'P12', 'D288'])
+
+    def test_frozen_version_one_keeps_old_tags(self):
+        self.publication['policy']['upload_metadata']['version'] = 1
+        self.assertEqual(self.metadata()['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative'])
 
     def test_actual_unassigned_material_omits_did(self):
         self.attribution = {'unassigned': True}
         self.assertEqual(self.metadata()['display_name'], f'es GAME 07 {fixtures.CODE}')
         self.assertNotIn('derivative', self.metadata()['tags'])
+        self.assertEqual(self.metadata()['tags'], ['es', 'Candy Crush', fixtures.CODE, '07'])
 
     def test_missing_metadata_is_omitted_without_blocking_upload(self):
         for field in ('category', 'pid', 'evidence_ref'):
@@ -66,6 +82,7 @@ class VideoUploadMetadataTests(unittest.TestCase):
                     self.assertNotIn(' GAME ', f' {result["display_name"]} ')
                 elif field == 'pid':
                     self.assertNotIn(' 07 ', f' {result["display_name"]} ')
+                    self.assertNotIn('07', result['tags'])
                 else:
                     self.assertIn('GAME', result['display_name'])
                     self.assertIn('07', result['display_name'])
@@ -74,18 +91,19 @@ class VideoUploadMetadataTests(unittest.TestCase):
         publication = {'policy': self.defaults['publication'], 'product_tag': ''}
         result = upload_metadata(self.record, self.spec, self.defaults, publication,
                                  self.attribution, fixtures.CODE, 'es')
-        self.assertEqual(result['tags'], ['es', fixtures.CODE, 'derivative'])
+        self.assertEqual(result['tags'], ['es', fixtures.CODE, 'derivative', '07', 'D288', 'D299'])
 
     def test_unusable_optional_product_tag_is_omitted(self):
         for product in ('糖果消除', 'Not A Product Tag', 'https://example.invalid'):
             with self.subTest(product=product):
                 self.publication['product_tag'] = product
-                self.assertEqual(self.metadata()['tags'], ['es', fixtures.CODE, 'derivative'])
+                self.assertEqual(self.metadata()['tags'], ['es', fixtures.CODE, 'derivative', '07', 'D288', 'D299'])
 
     def test_readback_requires_code_and_rejects_non_english_extras(self):
         expected = self.metadata()['tags']
         verify_tags(expected, set(expected) - {'es'} | {'ES'}, 'es', english_only=True)
-        for actual in (set(expected) - {fixtures.CODE}, set(expected) | {'二创'}):
+        for actual in (set(expected) - {fixtures.CODE}, set(expected) - {'07'},
+                       set(expected) - {'D299'}, set(expected) | {'二创'}):
             with self.subTest(actual=actual), self.assertRaises(WorkflowError):
                 verify_tags(expected, actual, 'es', english_only=True)
 
@@ -127,19 +145,20 @@ class VideoUploadMetadataIntegrationTests(unittest.TestCase):
         spec['material_metadata'] = {'category': 'GAME', 'pid': '07', 'evidence_ref': 'synthetic mapping'}
         result = fireplay.prepare_return(fixtures.CODE, spec, self.root)
         self.assertEqual(result['packages'][0]['name'], f'es GAME 07 {fixtures.CODE}')
-        self.assertEqual(result['packages'][0]['tags'], ['es', 'crush', fixtures.CODE])
+        self.assertEqual(result['packages'][0]['tags'], ['es', 'crush', fixtures.CODE, '07'])
         operation = fireplay.dispatch(fixtures.CODE, root=self.root)['operation']
         self.assertEqual(operation['id'], 'upload-1')
         fireplay.dispatch(fixtures.CODE, True, self.root)
         self.verify_upload('upload-1')
         operation = fireplay.dispatch(fixtures.CODE, True, self.root)['operation']
         self.assertEqual(operation['arguments']['items'][0]['name'], result['packages'][0]['name'])
-        self.assertEqual(operation['arguments']['items'][0]['tags'], ['es', 'crush', fixtures.CODE])
+        self.assertEqual(operation['arguments']['items'][0]['tags'], ['es', 'crush', fixtures.CODE, '07'])
         fireplay.receipt(fixtures.CODE, 'import-1', {'response': {'material_id': fixtures.MID}}, self.root)
         fireplay.dispatch(fixtures.CODE, True, self.root)
         material = {'id': fixtures.MID, 'name': result['packages'][0]['display_name'],
-                    'isPublic': False, 'sharedDeptId': 'test', 'tags': ['es', 'crush', fixtures.CODE]}
-        for tags in (['es', 'crush'], ['es', 'crush', fixtures.CODE, '二创']):
+                    'isPublic': False, 'sharedDeptId': 'test', 'tags': ['es', 'crush', fixtures.CODE, '07']}
+        for tags in (['es', 'crush'], ['es', 'crush', fixtures.CODE],
+                     ['es', 'crush', fixtures.CODE, '07', '二创']):
             with self.subTest(tags=tags), self.assertRaises(WorkflowError):
                 fireplay.receipt(fixtures.CODE, 'verify-1',
                                  {'response': {'material': {**material, 'tags': tags}}}, self.root)

@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -20,6 +21,7 @@ from collector import Collector
 from video_localizer.ledger import Conflict, seconds
 from console_data import ConsoleData
 from console_events import EventHub
+from console_execution import execution_windows, first_closure_cutoff
 from console_panel import handoff, notified
 from console_requirements import add_ledger_evidence
 from source_capacity import project_capacity
@@ -39,9 +41,10 @@ class WorkbenchServer(ThreadingHTTPServer):
         self.cache = None
         self.cache_at = 0
         self.cache_lock = threading.Lock()
+        self.efficiency_lock = threading.Lock()
         self.ledger_token = secrets.token_urlsafe(32)
-        self.collector = Collector(root, self.store)
         self.console = ConsoleData(root, self.store)
+        self.collector = Collector(root, self.store, capture_usage=self.console.capture_session_usage)
         self.console_events = EventHub(root, self.console.home, self.invalidate_console)
         super().__init__(address, Handler)
         if collect:
@@ -265,6 +268,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Invalid ledger view')
                 result = self.server.collector.view(activity=view == '')
                 rows = result['requirements']
+                source_rows = rows
                 result['unlinked_total'] = sum(not r.get('countable') for r in rows)
                 if view in {'', 'list'}:
                     add_ledger_evidence(store, rows)
@@ -291,6 +295,16 @@ class Handler(BaseHTTPRequestHandler):
                 days = int(arg('days') or 14)
                 if days not in {7,14,30,90}: raise ValueError('Invalid period')
                 ledger = self.server.collector.ledger
+                start, zone = ledger.efficiency_settings() if view in {'history', 'list'} else (None, None)
+                if view == 'history':
+                    rows = ledger.efficiency_scope(rows, start, zone)
+                    if start is not None:
+                        today = datetime.fromisoformat(result['read_at']).astimezone(zone).date()
+                        days = max(1, (today - start).days + 1)
+                    result['efficiency_start_date'] = start.isoformat() if start else None
+                if view == 'list':
+                    result['daily_production'] = ledger.daily_production(
+                        ledger.efficiency_scope(source_rows, start, zone), result['read_at'], start, zone)
                 if view in {'', 'list'}:
                     rows.sort(key=lambda row: (
                         seconds(row.get('platform_created_at')) or seconds(row.get('received_at'))
@@ -303,12 +317,18 @@ class Handler(BaseHTTPRequestHandler):
                         result['retry_coverage'] = coverage
                     except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
                         result['retry_coverage'] = None
-                result.update(requirements=rows, metrics=ledger.metrics(rows,days=days),
+                metrics = (ledger.metrics(rows, at=result['read_at'], days=days, zone=zone.key) if view == 'history'
+                           else ledger.metrics(rows, days=days))
+                result.update(requirements=rows, metrics=metrics,
                               total_rows=len(result['requirements']), csrf_token=self.server.ledger_token)
                 if view in {'', 'efficiency'}:
                     result['benchmark'] = ledger.benchmark(rows)
                 if view == 'history':
-                    result['historical_timing'] = ledger.historical_timing(rows, result['metrics'], result['read_at'])
+                    with self.server.efficiency_lock:
+                        result['historical_timing'] = ledger.historical_timing(
+                            rows, result['metrics'], result['read_at'],
+                            execution_windows=execution_windows(self.server.console, source_rows),
+                            historical_cutoff=lambda row, finish, cutoff: first_closure_cutoff(store, row, finish, cutoff))
                     try:
                         result['legacy_benchmark'] = json.loads(
                             (store.root / 'workbench/legacy-benchmark.json').read_text(encoding='utf-8'))

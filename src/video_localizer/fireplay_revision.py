@@ -160,7 +160,8 @@ def linked_repair_request(previous, decision, root):
     return record
 
 
-def completed_repair_pending(previous, folder, root, video_indices=None, repair_locale=None, repair_locales=None):
+def completed_repair_pending(previous, folder, root, video_indices=None, repair_locale=None, repair_locales=None,
+                             repair_packages=None):
     """Detect a newly finalized repair without reopening funding or writes.
 
     Used only with an explicit user repair decision. Settled prior receipts stay
@@ -197,6 +198,34 @@ def completed_repair_pending(previous, folder, root, video_indices=None, repair_
         requested = {key for key in requested if key[1] in locales}
         if len(requested) != len(locales):
             return False
+    if repair_packages is not None:
+        from . import bundles, fireplay_publication
+
+        require(isinstance(repair_packages, list), 'Repair packages must be a list')
+        verified = set()
+        sources = {video['index']: video['source']['sha256'] for video in previous['videos']}
+        for package in repair_packages:
+            key = (package['video_index'], package['locale'])
+            require(key in requested and key not in verified, 'Repair package is outside the authorized source and locale scope')
+            directory = inside(root, package['package'])
+            manifest = bundles.verify(directory)
+            metadata = manifest['metadata']
+            require(manifest['kind'] == 'delivery'
+                    and metadata['target_language'] == key[1]
+                    and metadata['source_sha256'] == sources[key[0]]
+                    and metadata['video_sha256'] != prior[key]['sha256']
+                    and file_hash(directory / 'final.mp4') == metadata['video_sha256'],
+                    'Repair package needs new verified bytes for the exact source and locale')
+            if metadata['status'] == 'delivered' and metadata['technical_decision'] == 'pass':
+                quality_path = directory / 'payload/outputs/quality.json'
+                quality = read_json(quality_path) if quality_path.is_file() else {}
+                require(quality.get('decision') == 'pass' and quality.get('video_sha256') == metadata['video_sha256'],
+                        'Repair package needs its recorded quality pass for the exact new video')
+            else:
+                fireplay_publication.eligible(previous['code'], directory, manifest, root)
+            fireplay_publication.require_clear(previous['code'], sources[key[0]], metadata['video_sha256'], root)
+            verified.add(key)
+        return verified == requested
     changed = set()
     for video in previous['videos']:
         for member in video.get('members', []):

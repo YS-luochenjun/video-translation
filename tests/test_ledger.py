@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workbench'))
 from collector import Collector, event_files
 from store import Store
-from video_localizer.ledger import Ledger, Conflict
+from video_localizer.ledger import Conflict, Ledger, digest, seconds
 
 
 def sha(value):
@@ -149,7 +149,7 @@ class LedgerTests(unittest.TestCase):
         timing = self.ledger.historical_timing(self.ledger.view(current_only=True)['requirements'], metrics,
                                               at='2026-10-27T12:00:00Z')
         self.assertEqual([row['id'] for row in timing['requests']], [current['id']])
-        self.assertEqual(timing['request_mean_seconds'], 3540)
+        self.assertIsNone(timing['requests'][0]['seconds_per_language'])
         benchmark = self.ledger.benchmark()
         self.assertEqual(benchmark['completed_samples'], 2)
         self.assertEqual(benchmark['comparable_samples'], 1)
@@ -207,11 +207,141 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.req()['state'], 'expired')
         metrics = self.ledger.metrics(at='2026-10-27T12:00:00Z', days=1)
         timing = self.ledger.historical_timing([self.req()], metrics, at='2026-10-27T12:00:00Z')
-        self.assertEqual(timing['request_median_seconds'], 3540)
         sample, = timing['requests']
-        self.assertEqual((sample['task_count'], sample['language_count'], sample['seconds_per_language']), (6, 3, 1180))
+        self.assertEqual(sample['language_groups'], [{'video_count': 2, 'language_count': 3}])
+        self.assertIsNone(sample['seconds_per_language'])
         self.assertEqual(self.ledger.metrics()['open'], 0)
         self.assertTrue(all(not t['output_available'] for t in self.store.snapshot()['tasks']))
+
+    def test_execution_adds_production_and_upload_without_queue_or_reminder_gaps(self):
+        self.fixture()
+        self.collector.sync()
+        row = self.req()
+        locales = ['ar', 'en', 'es', 'fr', 'id', 'ja', 'ko', 'vi']
+        scope = [{'video_id': f'video:{index}', 'source_sha256': str(index), 'targets': locales}
+                 for index in range(1, 4)]
+        row.update(scope=scope, scope_id=digest(scope), task_count=24,
+                   first_started_at='2026-10-27T08:00:00Z', first_scope_output_at='2026-10-27T09:00:00Z',
+                   platform={'state': 'verified', 'verified': 24, 'platform_read_at': '2026-10-27T11:10:00Z'})
+        self.ledger.reconcile([row], [], {})
+        with self.ledger.connection(True) as db:
+            for kind, minute in [('block', 15), ('block', 17), ('resume', 25)]:
+                self.ledger.event(db, f'{kind}-{minute}', kind, {'scope_id': row['scope_id']},
+                                  row['id'], occurred=f'2026-10-27T08:{minute:02}:00Z')
+            self.ledger.event(db, 'previous-scope', 'block', {'scope_id': 'previous'},
+                              row['id'], occurred='2026-10-27T08:30:00Z')
+
+        def stamp(time):
+            return seconds(f'2026-10-27T{time}:00Z')
+
+        turns = [(stamp('07:50'), stamp('09:00'), [(stamp('08:20'), stamp('08:30'))]),
+                 (stamp('08:40'), stamp('08:50'), []),
+                 (stamp('11:05'), stamp('11:18'), [])]
+        clock = '2026-10-27T12:00:00Z'
+        metrics = self.ledger.metrics(at=clock, days=1)
+        video_turns = {'video:1': turns[:1], 'video:2': turns[1:2], 'video:3': turns[2:]}
+        timing = self.ledger.historical_timing([self.req()], metrics, at=clock,
+                                               execution_windows=lambda row, cutoff: (turns, video_turns))
+        sample, = timing['requests']
+        self.assertEqual(sample['language_groups'], [{'video_count': 3, 'language_count': 8}])
+        self.assertEqual((sample['execution_seconds'], sample['seconds_per_language']), (3000, 56.25))
+        self.assertEqual(timing['execution_median_seconds'], 3000)
+        pending = {**self.req(), 'scope_id': 'different-scope', 'platform': {'state': 'partial', 'verified': 23}}
+        timing = self.ledger.historical_timing([pending], metrics, at=clock,
+                                               execution_windows=lambda row, cutoff: self.fail('Incomplete delivery must not read chats'))
+        self.assertIsNone(timing['requests'][0]['seconds_per_language'])
+
+    def test_completed_efficiency_is_sampled_once_even_with_new_verification_or_missing_logs(self):
+        self.fixture()
+        self.collector.sync()
+        base = {**self.req(), 'scope_first_started_at': '2026-10-27T08:00:00Z',
+                'scope_first_complete_at': '2026-10-27T09:00:00Z', 'task_count': 2,
+                'scope': [{'video_id': 'video:1', 'targets': ['es', 'fr']}]}
+        early = seconds('2026-10-27T09:10:00Z')
+        late = seconds('2026-10-27T11:00:00Z')
+        start = seconds(base['scope_first_started_at'])
+        platform = {'state': 'closed', 'verified': 2, 'first_verified_at': '2026-10-27T09:10:00Z',
+                    'platform_read_at': '2026-10-27T11:00:00Z'}
+        row = {**base, 'scope_id': 'closed-scope', 'platform': platform}
+        no_log = {**row, 'id': 'fireplay:unavailable'}
+        clock = '2026-10-27T12:00:00Z'
+        metrics = self.ledger.metrics(at=clock, days=1)
+        calls = []
+
+        def windows(requirement, cutoff):
+            calls.append((requirement['id'], cutoff))
+            return ([], {}) if requirement is no_log else ([(start, early, []), (early + 60, late, [])], {})
+
+        first = self.ledger.historical_timing([row, no_log], metrics, at=clock, execution_windows=windows)
+        self.assertEqual(calls, [(row['id'], early), (no_log['id'], early)])
+        self.assertEqual([item['execution_seconds'] for item in first['requests']], [4200, None])
+        self.assertEqual([item['seconds_per_language'] for item in first['requests']], [2100, None])
+        fresh_ledger = Ledger(self.root)
+        changed = {**row, 'platform': {'state': 'partial', 'verified': 1}, 'threads': [{'threadId': 'new'}]}
+        second = fresh_ledger.historical_timing([changed, no_log], metrics, at=clock,
+                                                execution_windows=lambda row, cutoff: self.fail('Frozen chat was re-read'))
+        self.assertEqual(first, second)
+
+    def test_two_hour_stop_counts_only_the_two_ten_minute_execution_segments(self):
+        self.fixture()
+        self.collector.sync()
+        clock = '2026-10-27T12:00:00Z'
+        row = {**self.req(), 'origin': 'local', 'scope_first_started_at': '2026-10-27T08:00:00Z',
+               'scope_first_complete_at': '2026-10-27T10:20:00Z',
+               'scope': [{'video_id': 'video:1', 'targets': ['es', 'fr', 'ja', 'en', 'vi', 'ar']}]}
+        start = seconds(row['scope_first_started_at'])
+        turns = [(start, start + 600, []), (start + 7800, start + 8400, [])]
+        metrics = self.ledger.metrics(at=clock, days=1)
+        timing = self.ledger.historical_timing([row], metrics, at=clock,
+                                               execution_windows=lambda row, cutoff: (turns, {}))
+        sample, = timing['requests']
+        self.assertEqual((sample['execution_seconds'], sample['seconds_per_language']), (1200, 200))
+
+    def test_efficiency_cutoff_uses_demand_date_and_trims_mean_and_median(self):
+        self.fixture()
+        self.collector.sync()
+        self.put('config/ledger.json', {'efficiency_start_date': '2026-11-27', 'efficiency_timezone': 'Asia/Shanghai'})
+        start, zone = self.ledger.efficiency_settings()
+        clock = '2026-11-30T04:00:00Z'
+        anchor = '2026-11-27T01:00:00Z'
+        base = {**self.req(), 'origin': 'local', 'scope_first_started_at': anchor,
+                'scope_first_complete_at': '2026-11-27T02:00:00Z',
+                'scope': [{'video_id': 'video:1', 'targets': ['es', 'fr']}]}
+        rows = [{**base, 'code': f'ACM-20261127-{index:03}', 'id': str(index)} for index in range(1, 21)]
+        old = {**base, 'code': 'ACM-20261126-001', 'id': '99'}
+        fallback = {**base, 'code': 'MANUAL', 'platform_created_at': '2026-11-26T16:00:00Z', 'id': 'manual'}
+        self.assertEqual(self.ledger.efficiency_scope([old, fallback, *rows], start, zone), [fallback, *rows])
+        metrics = self.ledger.metrics(at=clock, days=4, zone=zone.key)
+        active_start = seconds(anchor)
+        result = self.ledger.historical_timing(rows, metrics, at=clock, execution_windows=lambda row, cutoff: (
+            [(active_start, active_start + int(row['id']) ** 2, [])], {}))
+        retained = [index ** 2 for index in range(2, 19)]
+        self.assertEqual(result['execution_average'], {'seconds': sum(retained) / 17, 'count': 17, 'total': 20})
+        self.assertEqual(result['execution_median_seconds'], 100)
+        self.assertEqual(result['language_average'], {'seconds': sum(retained) / 34, 'count': 17, 'total': 20})
+
+    def test_daily_production_counts_first_versions_and_excludes_reuse_or_old_requests(self):
+        self.fixture()
+        self.collector.sync()
+        self.put('config/ledger.json', {'efficiency_start_date': '2026-11-27', 'efficiency_timezone': 'Asia/Shanghai'})
+        start, zone = self.ledger.efficiency_settings()
+        current = {**self.req(), 'code': 'ACM-20261127-001', 'platform_created_at': '2026-11-26T16:00:00Z',
+                   'reuses': [{'video_id': 'video:1', 'locale': 'ja'}]}
+        old = {**current, 'code': 'ACM-20261126-001', 'id': 'old'}
+        tasks = self.ledger.task_rows()
+        for task in tasks:
+            task['created_at'] = '2026-11-26T16:05:00Z'
+            if task['video_id'] == 'video:1':
+                task['first_complete_at'] = {'es': '2026-11-27T03:00:00Z', 'fr': '2026-11-28T01:00:00Z',
+                                             'ja': '2026-11-28T02:00:00Z'}[task['locale']]
+        old_task = {**tasks[0], 'id': 'old-task', 'requirement_id': old['id'], 'first_complete_at': '2026-11-28T01:00:00Z'}
+        self.ledger.reconcile([current, old], [*tasks, old_task], {})
+        finished = next(task for task in tasks if task['video_id'] == 'video:1' and task['locale'] == 'es')
+        self.ledger.reconcile([current, old], [{**finished, 'first_complete_at': '2026-11-29T01:00:00Z'}], {})
+        selected = self.ledger.efficiency_scope([current, old], start, zone)
+        result = self.ledger.daily_production(selected, '2026-11-29T04:00:00Z', start, zone)
+        self.assertEqual(result['days'], [{'date': '2026-11-29', 'count': 0}, {'date': '2026-11-28', 'count': 1},
+                                          {'date': '2026-11-27', 'count': 1}])
 
     def test_multivideo_scope_dedup_partial_outputs_and_restart(self):
         self.fixture()

@@ -9,6 +9,8 @@
 3. 多编号/明确范围先 `fireplay-pull SPEC`，使用 `agent/templates/fireplay-pull.json`，按返回host_actions完整读取summary_pages，每页保存真实arguments/response；P0先排冲突资源，P1持续并行。只读询问不启动未交办列表；每需求独立查看、聊天和计费，不开跨需求总池。
 4. `fireplay-source CODE --video N` 给出精确查询。YouTube 链接按下节查库并补齐。对媒体直链和 Fireplay 视频附件使用 `fireplay-source CODE --download --video N`。下载后用 ffprobe 核验视频流、时长和尺寸并登记 SHA256，附件还核对实际字节数。续作复用已通过校验的文件。旧库若尺寸仅为 HD 分类而与实际文件不同，先读精确 `material_detail`。原查询的 `items` 与真实详情 `material_detail` 可组成 receipt。仅当资源 ID、R2 地址、YouTube ID 和实际字节数完全一致，且详情明确 `hasExactDimensions=false` 时，登记实际尺寸和原标注差异。其他尺寸冲突保留阻塞。
 
+遵守[原片保全与广告语境](../contracts/workflow-source.md#1-收件)。YouTube 来源按精确视频 ID 和实际下载记录接入。遇到原片疑似缺段、画面内容不符或首尾不一致时，沿同一视频 ID 另取原片，对照完整时长、镜头顺序、首尾及相关声音。平台不同清晰度或封装可产生不同文件哈希，已登记的哈希仍用于核验本地原始字节。另取文件和比较证据放独立路径，已登记的原片和历史制作记录原样保留。
+
 ### 原片优先级
 
 1. 优先采用需求正文和参考栏中的可识别视频链接，对同一原片去重。已选链接的文件暂不可取时，沿该链接恢复。

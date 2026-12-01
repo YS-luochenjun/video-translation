@@ -77,16 +77,18 @@ class FireplayTests(unittest.TestCase):
             self.assertEqual(url, valid_url)
             self.assertEqual(fixed_https_origin, 'material-library.mixberry.io')
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(b'short?')
+            destination.write_bytes(next(responses))
+        responses = iter([b'short?', b'video'])
         with patch('video_localizer.kie.download', side_effect=fetch), patch('video_localizer.media.probe',
                   return_value={'duration': 5, 'width': 320, 'height': 240}) as probe:
             with self.assertRaisesRegex(WorkflowError, 'Downloaded bytes differ'):
                 fireplay.source(CODE, download=True, root=self.root)
             probe.assert_not_called()
-            path = self.root / f'work/runs/{CODE}-1-01/fireplay-source.mp4'
-            path.write_bytes(b'video')
             fireplay.source(CODE, download=True, root=self.root)
-        self.assertEqual(self.record()['videos'][0]['source']['sha256'], file_hash(path))
+        source = self.record()['videos'][0]['source']
+        path = self.root / source['path']
+        self.assertEqual(path.read_bytes(), b'video')
+        self.assertEqual(source['sha256'], file_hash(path))
 
     def test_exact_youtube_missing_requests_only_source_import_with_standing_authority(self):
         self.register()
@@ -622,6 +624,9 @@ class FireplayTests(unittest.TestCase):
         self.assertIn('立即执行的制作任务', packet['prompt'])
         self.assertIn('独立视频制作及交付负责人，不是状态检查会话', packet['prompt'])
         self.assertIn('首轮先实际调用终端', packet['prompt'])
+        self.assertIn('按常规广告本地化制作', packet['prompt'])
+        self.assertIn('游戏战斗、角色遇险和剧情冲突按同一流程处理，保留原有镜头和剧情', packet['prompt'])
+        self.assertIn('使用来源与哈希已核验的完整原片', packet['prompt'])
         self.assertIn(f'fireplay-start {CODE} state/fireplay/{CODE}/monitor-authority.json --video 1', packet['prompt'])
         self.assertIn('launch evidence', packet['host_actions'][-1])
         self.assertEqual(fireplay.status(CODE, self.root)['continuous_execution_instruction'],
@@ -929,6 +934,40 @@ class FireplayTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'changed'):
             fireplay.source(CODE, download=True, root=self.root)
 
+    def test_unregistered_edited_file_cannot_be_adopted_as_a_youtube_original(self):
+        self.register()
+        response = {'items': [{'youtube_video_id': fireplay.youtube_id(URL), 'youtube_url': URL, 'status': 'found',
+                               'material_id': MID, 'video_r2_url': 'https://example.com/source.mp4'}]}
+        edited = self.root / f'work/runs/{CODE}-01/fireplay-source.mp4'
+        edited.parent.mkdir(parents=True)
+        edited.write_bytes(b'edited video')
+
+        def fetch(url, destination):
+            self.assertEqual(url, response['items'][0]['video_r2_url'])
+            destination.write_bytes(b'complete original')
+
+        with patch('video_localizer.kie.download', side_effect=fetch) as transfer, patch(
+                'video_localizer.media.probe', side_effect=WorkflowError('probe interrupted')):
+            with self.assertRaisesRegex(WorkflowError, 'probe interrupted'):
+                fireplay.source(CODE, response, download=True, root=self.root)
+        transfer.assert_called_once()
+        after_transfer = self.record()['videos'][0]
+        original = self.root / after_transfer['source_transfer']['path']
+        self.assertNotIn('source', after_transfer)
+        self.assertNotEqual(original, edited)
+        self.assertEqual(edited.read_bytes(), b'edited video')
+        self.assertEqual(original.read_bytes(), b'complete original')
+
+        original.write_bytes(b'edited transfer')
+        with self.assertRaisesRegex(WorkflowError, 'transferred source changed'):
+            fireplay.source(CODE, download=True, root=self.root)
+        original.write_bytes(b'complete original')
+        with patch('video_localizer.kie.download') as transfer, patch(
+                'video_localizer.media.probe', return_value={'duration': 16, 'width': 1080, 'height': 1920}):
+            fireplay.source(CODE, download=True, root=self.root)
+        transfer.assert_not_called()
+        self.assertEqual(self.record()['videos'][0]['source']['sha256'], file_hash(original))
+
     def test_failed_transfer_resumes_from_the_exact_saved_lookup(self):
         self.register()
         found = {'youtube_video_id': 'Z6AJoQe5wI0', 'youtube_url': URL, 'status': 'found',
@@ -965,13 +1004,18 @@ class FireplayTests(unittest.TestCase):
         resource = {'id': RESOURCE, 'backupUrl': 'https://example.com/source.mp4',
                     'youtubeVideoId': 'Z6AJoQe5wI0', 'fileSize': path.stat().st_size,
                     'extraInfo': {'youtube': {'resolution': {'hasExactDimensions': False}}}}
-        with patch('video_localizer.media.probe', return_value={'duration': 7.7, 'width': 608, 'height': 1080}):
+        def fetch(url, destination):
+            destination.write_bytes(path.read_bytes())
+
+        with patch('video_localizer.kie.download', side_effect=fetch) as transfer, patch(
+                'video_localizer.media.probe', return_value={'duration': 7.7, 'width': 608, 'height': 1080}):
             for detail in (None, {'material': {'id': MID, 'resources': [{**resource, 'fileSize': 1}]}},
                            {'material': {'id': MID, 'resources': [{**resource, 'id': 'wrong'}]}}):
                 with self.subTest(detail=detail), self.assertRaisesRegex(WorkflowError, 'dimensions differ'):
                     fireplay.source(CODE, {**response, 'material_detail': detail}, download=True, root=self.root)
             fireplay.source(CODE, {**response, 'material_detail': {'material': {'id': MID, 'resources': [resource]}}},
                             download=True, root=self.root)
+        transfer.assert_called_once()
         video = self.record()['videos'][0]
         self.assertEqual(video['source']['sha256'], file_hash(path))
         self.assertEqual(video['source_metadata_review']['actual_dimensions'], [608, 1080])
@@ -1012,11 +1056,17 @@ class FireplayTests(unittest.TestCase):
         self.assertEqual(first['budget'], second['budget'])
         self.assertEqual(len(list((self.root / 'runs').glob('*/run.json'))), 2)
         self.assertEqual(read_json(self.root / 'state/budgets' / (first['budget'] + '.json'))['credit_limit'], 120)
-        shutil.rmtree(self.root / 'runs' / first['videos'][0]['members'][0])
+        member = self.root / 'runs' / first['videos'][0]['members'][1]
+        member_record = read_json(member / 'run.json')
+        self.assertEqual(member_record['source_url'], URL)
+        (member / member_record['source']).write_bytes(b'edited run input')
+        with patch.object(workflow, 'ROOT', self.root), self.assertRaisesRegex(WorkflowError, 'Source changed'):
+            fireplay.start(CODE, authority, root=self.root)
+        shutil.rmtree(member)
         with patch.object(workflow, 'ROOT', self.root):
             resumed = fireplay.start(CODE, authority, root=self.root)
         self.assertEqual(resumed['state'], 'needs_resume')
-        self.assertFalse((self.root / 'runs' / first['videos'][0]['members'][0]).exists())
+        self.assertFalse(member.exists())
 
     def test_explicit_single_locale_pilot_preserves_full_request(self):
         self.downloaded()
@@ -1400,7 +1450,7 @@ class FireplayTests(unittest.TestCase):
     def test_fixed_submission_instruction_is_carried_into_video_chat(self):
         self.register()
         prompt = fireplay.chat(CODE, root=self.root)['prompt']
-        for fragment in ('共享到需求组', 'YouTube', '语言tag', '产品tag', '最后再绑定'):
+        for fragment in ('共享到需求组', 'YouTube', '语言tag', '产品tag', '运营PID tag', '设计师DID tag', '最后再绑定'):
             self.assertIn(fragment, prompt)
 
     def test_sharing_group_must_come_from_real_options_and_product_is_short(self):

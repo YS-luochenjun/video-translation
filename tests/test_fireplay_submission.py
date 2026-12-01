@@ -1,6 +1,7 @@
 """Fireplay acceptance closes the owner workflow; YouTube runs on the platform."""
 import unittest
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 import test_fireplay as fixtures
 from video_localizer import fireplay, fireplay_monitor, fireplay_submission, batches
@@ -114,10 +115,10 @@ class SubmissionClosureTests(unittest.TestCase):
         self.assertTrue(fireplay_submission.completion_gate(self.record(),self.root)['can_close'])
         self.assertEqual(fireplay_monitor.followups(self.root),[])
 
-    def completion(self, rows=None):
+    def completion(self, rows=None, observed_at=None):
         write_json(self.folder/'user-approved-return-1.json', {'requirement_id':fixtures.RID,
                    'state':'returned_user_approved','items':self.rows})
-        return fireplay_submission.verify_completion(fixtures.CODE, {'serverTime':utc_now(),
+        return fireplay_submission.verify_completion(fixtures.CODE, {'serverTime':observed_at or utc_now(),
             'items':[{'id':fixtures.RID, 'status':'done', 'materials':rows if rows is not None else
                       [{'id':r['material_id']} for r in self.rows]}]}, self.root)
 
@@ -127,6 +128,17 @@ class SubmissionClosureTests(unittest.TestCase):
         self.assertFalse(result['complete'])
         self.assertEqual([(r['locale'],r['reason']) for r in result['missing']],
                          [('ko','material_not_in_current_platform_binding')])
+
+    def test_rechecking_delivery_preserves_first_complete_platform_read(self):
+        early = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        self.assertEqual(self.completion(observed_at=early)['first_verified_at'], early)
+        partial = self.completion([{'id': fixtures.MID}])
+        self.assertFalse(partial['complete'])
+        self.assertEqual(partial['first_verified_at'], early)
+        repeated = self.completion()
+        self.assertTrue(repeated['complete'])
+        self.assertNotEqual(repeated['platform_read_at'], early)
+        self.assertEqual(repeated['first_verified_at'], early)
 
     def test_completion_requires_all_sources_and_does_not_trust_done_status(self):
         record = self.record()

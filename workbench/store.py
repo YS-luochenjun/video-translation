@@ -386,9 +386,10 @@ class Store:
             result['review_queue_state'] = 'unavailable'
         else:
             result['review_queue_state'] = 'available'
-        by_path = {row['path']: row for row in review_rows}
+        by_path = {row['path']: {**row, 'scope': row['scope'] if isinstance(row['scope'], dict) else {}}
+                   for row in review_rows}
         catalog_paths = {entry.get('path') for entry in entries}
-        for row in review_rows:
+        for row in by_path.values():
             if row['path'] in catalog_paths or row['status'] == 'evidence_copy':
                 continue
             public = not row['path'].startswith('knowledge/local/')

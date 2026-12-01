@@ -45,6 +45,7 @@ def publication(store, path, request):
     check = store.read(check_path)
     result = {'state': 'unrecorded', 'verified': None, 'expected': None,
               'checked_at': check.get('checked_at'), 'platform_read_at': check.get('platform_read_at'),
+              'first_verified_at': check.get('first_verified_at'),
               'closed_at': None, 'check_path': check_path if check else None}
     if not check: return result
     same_scope = (check.get('requirement_id') == request.get('requirement_id')

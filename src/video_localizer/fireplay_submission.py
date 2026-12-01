@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 from .common import ROOT, file_hash, object_hash, read_json, require, utc_now, write_json
+from .ledger import seconds
 
 
 
@@ -174,7 +175,23 @@ def verify_completion(code, spec, root=ROOT):
               'platform_updated_at': row.get('updatedAt'),
               'checked_at': utc_now(), 'request_sha256': file_hash(fireplay._folder(code, root) / 'request.json'),
               'scope': 'Current Fireplay binding of every requested source/locale; no downstream YouTube publication proof'}
-    write_json(fireplay._folder(code, root) / 'completion-check.json', result)
+    check_path = fireplay._folder(code, root) / 'completion-check.json'
+    try:
+        prior = read_json(check_path)
+    except (OSError, ValueError):
+        prior = {}
+    first_verified = []
+    if isinstance(prior, dict) and all(prior.get(key) == result[key] for key in
+                                      ('requirement_id', 'code', 'content_version', 'expected_count')):
+        first_verified.append(prior.get('first_verified_at'))
+        if prior.get('complete') is True and prior.get('verified_count') == result['expected_count'] and not prior.get('missing'):
+            first_verified.append(prior.get('platform_read_at') or prior.get('checked_at'))
+    if result['complete']:
+        first_verified.append(result['platform_read_at'])
+    valid = [value for value in first_verified if seconds(value) is not None]
+    if valid:
+        result['first_verified_at'] = min(valid, key=seconds)
+    write_json(check_path, result)
     return result
 
 

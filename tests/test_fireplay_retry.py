@@ -59,6 +59,31 @@ class UploadRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'Only an unknown upload'):
             fireplay_retry.retry_upload(fixtures.CODE, 'es', self.spec(), True, self.root)
 
+    def test_exact_one_time_grant_can_extend_exhausted_automatic_retries_once(self):
+        self.start()
+        for attempt in [1, 2]:
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', self.spec(attempt), True, self.root)
+            fireplay.dispatch(fixtures.CODE, True, self.root)
+        original = read_json(self.box)
+        grant = {'code': fixtures.CODE, 'video_index': 1, 'locale': 'es', 'attempt': 4,
+                 'video_sha256': original['packages'][0]['sha256']}
+        spec = self.spec(3)
+        spec['one_time_retry'] = {**grant, 'locale': 'ja'}
+        spec['authority']['authorization_ref'] = 'synthetic-one-time-confirmation'
+        with self.assertRaisesRegex(WorkflowError, 'retry limit'):
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+        spec['one_time_retry'] = grant
+        fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+        saved = read_json(self.box)['upload_attempts']['upload-1']
+        self.assertEqual(saved[:2], original['upload_attempts']['upload-1'])
+        self.assertEqual(saved[2]['previous_operation'], original['operations']['upload-1'])
+        self.assertEqual(saved[2]['one_time_retry'], grant)
+        self.assertEqual(fireplay.dispatch(fixtures.CODE, True, self.root)['operation']['attempt'], 4)
+        spec['timeout_evidence'] = self.spec(4)['timeout_evidence']
+        spec['one_time_retry'] = {**grant, 'attempt': 5}
+        with self.assertRaisesRegex(WorkflowError, 'retry limit'):
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+
     def test_deferred_upload_resumes_and_binding_clears_only_completed_gap(self):
         self.start()
         box = read_json(self.box)

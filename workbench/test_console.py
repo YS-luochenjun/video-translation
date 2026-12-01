@@ -4,18 +4,21 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 import http.client
 import threading
 import sys
 from pathlib import Path
 
-from console_data import ConsoleData
+from console_data import ConsoleData, fingerprint
 from console_dispatch import prepare, acknowledge
+from console_execution import execution_windows, first_closure_cutoff
 from console_timeline import chains
 from console_panel import handoff, notified, read_api
 from console_events import EventHub
 from material_launch import plan as plan_launch, record as record_launch
-from video_localizer.ledger import now
+from video_localizer.common import object_hash
+from video_localizer.ledger import now, seconds
 
 
 class ConsoleTests(unittest.TestCase):
@@ -55,6 +58,68 @@ class ConsoleTests(unittest.TestCase):
     def test_missing_runtime_observation_is_never_idle(self):
         self.assertEqual(self.data.overview()['sessions'][0]['status'], 'unobserved')
         self.assertFalse(self.data.overview()['sessions'][0]['status_fresh'])
+
+    def test_execution_windows_use_bound_turns_and_skip_input_waits(self):
+        path = self.home/'sessions'/'production.jsonl'
+        path.parent.mkdir()
+        with sqlite3.connect(self.home/'state_5.sqlite') as db:
+            db.execute("UPDATE threads SET rollout_path=? WHERE id='thread-1'", (str(path),))
+
+        def timestamp(minute):
+            return f'2026-11-03T00:{minute:02}:00Z'
+
+        def record(minute, channel, kind=None, **payload):
+            return json.dumps({'timestamp': timestamp(minute), 'type': channel, 'payload': {'type': kind, **payload}})
+
+        path.write_text('\n'.join([
+            record(0, 'session_meta', id='thread-1'),
+            record(0, 'event_msg', 'task_started', turn_id='produce'),
+            record(1, 'response_item', 'message', role='user'),
+            record(3, 'response_item', 'reasoning'),
+            record(4, 'response_item', 'function_call', name='functions.request_user_input', call_id='ask'),
+            record(6, 'response_item', 'function_call_output', call_id='ask'),
+            record(15, 'event_msg', 'task_complete', turn_id='produce'),
+            record(42, 'event_msg', 'task_started', turn_id='upload'),
+            record(44, 'response_item', 'function_call', name='upload', call_id='run'),
+            record(50, 'event_msg', 'turn_aborted', turn_id='upload'),
+            record(51, 'event_msg', 'task_started', turn_id='open'),
+            record(52, 'response_item', 'reasoning'),
+            record(53, 'response_item', 'function_call', name='verify', call_id='delivery'),
+            record(54, 'response_item', 'function_call_output', call_id='delivery'),
+        ])+'\n')
+        row = {'id': 'local:production', 'origin': 'local', 'threads': [{'threadId': 'thread-1'}]}
+        to_epoch = lambda minute: seconds(timestamp(minute))
+        expected = [(to_epoch(3), to_epoch(15), [(to_epoch(4), to_epoch(6))]), (to_epoch(44), to_epoch(50), [])]
+        self.assertEqual(execution_windows(self.data, [row])(row), (expected, {}))
+        with path.open('a') as stream:
+            stream.write('\n'.join([record(57, 'event_msg', 'task_complete', turn_id='open'),
+                record(58, 'event_msg', 'task_started', turn_id='unrelated'),
+                record(59, 'response_item', 'reasoning')])+'\n')
+        self.assertEqual(execution_windows(self.data, [row])(row, to_epoch(55)),
+                         (expected + [(to_epoch(52), to_epoch(54), [])], {}))
+        self.assertEqual(execution_windows(self.data, [row, {**row, 'id': 'local:other'}])(row), ([], {}))
+        self.put('state/fireplay/ABC-20261103-001/request.json', {
+            'code': 'ABC-20261103-001', 'requirement_id': 'production', 'content_version': 'current',
+            'videos': [{'index': 1, 'chat': {'threadId': 'thread-2'}},
+                       {'index': 2, 'chat': {'threadId': 'thread-1'}}],
+        })
+        multi = {'id': 'fireplay:production', 'origin': 'fireplay', 'code': 'ABC-20261103-001',
+                 'content_version': 'current', 'threads': [{'threadId': 'thread-1'}, {'threadId': 'thread-2'}]}
+        self.assertEqual(execution_windows(self.data, [multi])(multi, to_epoch(51)), ([], {'video:2': expected}))
+
+    def test_legacy_efficiency_uses_first_same_scope_closure(self):
+        code = 'ABC-20261103-001'
+        row = {'id': 'fireplay:production', 'code': code, 'content_version': 'current', 'task_count': 2}
+        folder = f'state/fireplay/{code}/delivery-closures'
+        receipt = {'code': code, 'requirement_id': 'production', 'content_version': 'current',
+                   'complete': True, 'expected_count': 2, 'verified_count': 2}
+        earlier, first, repeat = (f'2026-11-03T0{hour}:00:00Z' for hour in (1, 3, 5))
+        for checked, version, closed in [('a', 'old', earlier), ('b', 'current', first), ('c', 'current', repeat)]:
+            identity = {**receipt, 'completion_check_sha256': checked * 64, 'content_version': version}
+            self.put(f'{folder}/{object_hash(identity)}.json', {**identity, 'closed_at': closed})
+        self.put(f'{folder}/wrong-name.json', {**receipt, 'closed_at': '2026-11-03T02:15:00Z'})
+        finish = seconds('2026-11-03T02:00:00Z')
+        self.assertEqual(first_closure_cutoff(self.data.store, row, finish, seconds(repeat)), seconds(first))
 
     def test_order_uses_user_input_not_execution_or_heartbeat(self):
         logs = {}
@@ -473,19 +538,28 @@ class ConsoleTests(unittest.TestCase):
             'unknown': {'run': 'run-first', 'actual_credits': None},
             'unassigned': {'run': 'other-run', 'actual_credits': 23},
         }}
+        for reservation in budget['reservations'].values():
+            reservation.update(created_at='2026-11-03T00:00:00Z', actual_credits_at='2026-11-03T00:03:00Z')
+        budget['reservations']['follow-up'] = {'run': 'run-first', 'actual_credits': 500,
+                                               'created_at': '2026-11-03T00:25:00Z',
+                                               'actual_credits_at': '2026-11-03T00:26:00Z'}
+        budget['reservations']['billed-later'] = {'run': 'run-first', 'actual_credits': 8,
+                                                 'created_at': '2026-11-03T00:04:00Z',
+                                                 'actual_credits_at': '2026-11-03T00:26:00Z'}
         self.put('state/budgets/shared.json', budget)
+        self.data.capture_session_usage([ledger], [])
         self.assertEqual(self.data.session_usage()['sessions'], [])
-        self.assertFalse((self.root/'state/ledger/session-usage.sqlite3').exists())
-        check = {**{key: request[key] for key in ('code', 'requirement_id', 'content_version')},
-                 'request_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-                 'complete': True, 'missing': [], 'expected_count': 2, 'verified_count': 2}
-        self.put('state/fireplay/ABC-20261103-001/completion-check.json', check)
-        self.data.cache.clear()
+        ledger['threads'].append({'threadId': 'thread-2'})
+        ledger['platform'] = {'state': 'closed', 'verified': 2, 'first_verified_at': '2026-11-03T00:10:00Z',
+                              'platform_read_at': '2026-11-03T01:00:00Z'}
+        self._write_token_usage(rollout, '2026-11-03T00:11:00Z', 100000, 4000, 90000)
+        self.assertEqual(self.data.session_usage()['sessions'], [])
+        self.data.capture_session_usage([ledger], [])
         sessions = self.data.session_usage()['sessions']
         self.assertEqual(len(sessions), 2)
         first = next(row for row in sessions if row['codex_total']==12345)
         self.assertEqual(first['requirements'], [{'code': request['code'], 'language_count': 2}])
-        self.assertEqual(first['kie'], {'known': 12, 'unknown': 1, 'ambiguous': 1})
+        self.assertEqual(first['kie'], {'known': 12, 'unknown': 2, 'ambiguous': 1})
         self.assertEqual(first['codex_breakdown'], {'input': 12000, 'output': 345, 'cached_input': 9000})
         self.assertEqual(sum(row['kie']['known'] for row in sessions if row['kie']), 31)
         self.assertNotIn(23, [row['kie']['known'] for row in sessions if row['kie']])
@@ -493,11 +567,17 @@ class ConsoleTests(unittest.TestCase):
         self.put('state/budgets/shared.json', budget)
         with sqlite3.connect(self.home/'state_5.sqlite') as db:
             db.execute("UPDATE threads SET tokens_used=99999 WHERE id='thread-1'")
-        self.data.cache.clear()
-        self.assertEqual(self.data.session_usage()['sessions'], sessions)
+        self._write_token_usage(rollout, '2026-11-03T00:30:00Z', 200000, 5000, 100000)
         ledger['content_version'] = 'v2'
-        self.data.cache.clear()
-        self.assertEqual(self.data.session_usage()['sessions'], [])
+        reopened = ConsoleData(self.root, codex_home=self.home)
+        with patch.object(reopened, 'threads', wraps=reopened.threads) as metadata, \
+             patch.object(reopened, '_completed_credits', side_effect=AssertionError('budget read after capture')), \
+             patch.object(reopened, '_settled_tokens', side_effect=AssertionError('chat data read after capture')):
+            self.assertEqual(reopened.session_usage()['sessions'], sessions)
+            metadata.assert_not_called()
+            reopened.capture_session_usage([ledger], [])
+            self.assertEqual(reopened.session_usage()['sessions'], sessions)
+            self.assertEqual(set(metadata.call_args.args[0]), {'outside'})
 
     def _write_token_usage(self, path, timestamp, inputs, outputs, cached):
         record = {'timestamp': timestamp, 'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
@@ -507,16 +587,21 @@ class ConsoleTests(unittest.TestCase):
         with path.open('a') as stream:
             stream.write(json.dumps(record)+'\n')
 
-    def test_legacy_usage_backfills_only_from_the_frozen_total_and_time(self):
+    def test_legacy_usage_preserves_prior_on_time_totals_and_corrects_late_totals(self):
         state = self.root/'state/ledger'
         state.mkdir(parents=True)
         frozen = {'codex_total': 120, 'kie': {'known': 7}, 'recorded_at': '2026-11-03T00:10:00+00:00'}
+        row = {'id': 'manual:fixture', 'code': 'TEST', 'origin': 'manual', 'state': 'complete',
+               'scope_id': 'scope', 'scope': [{'targets': ['es']}], 'task_count': 1, 'output_count': 1,
+               'scope_first_complete_at': '2026-11-03T00:10:00Z',
+               'threads': [{'threadId': f'thread-{number}'} for number in (1, 2, 3)]}
+        scope = fingerprint([(row['id'], row['scope_id'])])
         with sqlite3.connect(state/'session-usage.sqlite3') as db:
             db.execute('CREATE TABLE snapshots (thread TEXT, scope TEXT, usage TEXT NOT NULL, PRIMARY KEY (thread, scope))')
             db.executemany('INSERT INTO snapshots VALUES (?, ?, ?)', [
-                ('thread-1', 'scope', json.dumps(frozen)),
-                ('thread-2', 'scope', json.dumps({**frozen, 'codex_total': 333})),
-                ('thread-3', 'scope', json.dumps(frozen)),
+                ('thread-1', scope, json.dumps(frozen)),
+                ('thread-2', scope, json.dumps({**frozen, 'codex_total': 333, 'recorded_at': '2026-11-03T00:12:30Z'})),
+                ('thread-3', scope, json.dumps({**frozen, 'recorded_at': '2026-11-03T00:12:30Z'})),
             ])
         rollout = self.home/'archived_sessions/history.jsonl'
         rollout.parent.mkdir()
@@ -526,16 +611,21 @@ class ConsoleTests(unittest.TestCase):
         self._write_token_usage(rollout, '2026-11-03T00:12:00Z', 300, 33, 260)
         outside = self.home/'other.jsonl'
         outside.write_bytes(rollout.read_bytes())
-        threads = {f'thread-{number}': {'name': str(number), 'tokens_used': 333,
-                   'rollout_path': str(outside if number == 3 else rollout)} for number in (1, 2, 3)}
-        eligible = dict.fromkeys(threads, 'scope')
-        rows = {row['title']: row for row in self.data._completed_usage(threads, eligible, {}, {}, {})}
-        self.assertEqual(rows['1'], {'title': '1', 'requirements': [], **frozen,
-                                    'codex_breakdown': {'input': 100, 'output': 20, 'cached_input': 80}})
-        self.assertIsNone(rows['2']['codex_breakdown'])
+        self.data.threads = lambda identifiers: [
+            {'id': f'thread-{number}', 'name': str(number), 'tokens_used': 333,
+             'rollout_path': str(outside if number == 3 else rollout)} for number in (1, 2, 3)
+            if f'thread-{number}' in identifiers]
+        self.data.capture_session_usage([row], [])
+        rows = {usage['title']: usage for usage in self.data.session_usage()['sessions']}
+        self.assertEqual(rows['1']['codex_total'], 120)
+        self.assertEqual(rows['1']['codex_breakdown'], {'input': 100, 'output': 20, 'cached_input': 80})
+        self.assertEqual(rows['2']['codex_total'], 180)
+        self.assertEqual(rows['2']['kie'], frozen['kie'])
+        self.assertIsNone(rows['3']['codex_total'])
         self.assertIsNone(rows['3']['codex_breakdown'])
         self._write_token_usage(rollout, '2026-11-03T00:07:00Z', 115, 5, 1)
-        self.assertEqual({row['title']: row for row in self.data._completed_usage(threads, eligible, {}, {}, {})}, rows)
+        self.data.capture_session_usage([row], [])
+        self.assertEqual({row['title']: row for row in self.data.session_usage()['sessions']}, rows)
 
     def test_live_launch_check_reports_only_materials_returned_for_current_receipt(self):
         path, request, ledger = self.requirement_fixture()

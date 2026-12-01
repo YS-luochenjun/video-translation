@@ -18,8 +18,9 @@ const info = (name,value) => `<div class="info"><span>${esc(name)}</span><strong
 const documentButton = (path,title='查看正文') => path ? `<button class="table-action" data-document="${esc(path)}">${esc(title)}</button>` : '';
 function trimmedAverage(values) {
   const sorted = values.filter(Number.isFinite).sort((left,right)=>left-right);
-  const trim = Math.floor(sorted.length/10);
-  const retained = sorted.slice(trim,sorted.length-trim);
+  const lowCount = Math.floor(sorted.length/20);
+  const highCount = Math.floor(sorted.length/10);
+  const retained = sorted.slice(lowCount,sorted.length-highCount);
   return {
     average: retained.length ? retained.reduce((sum,value)=>sum+value,0)/retained.length : null,
     count: retained.length,
@@ -29,7 +30,9 @@ function trimmedAverage(values) {
 let snapshot = null, detail = null, catalog = null, tab = 'overview', query = '', filter = 'all', knowledgeQuery = '', knowledgeKind = 'method', knowledgeReview = 'actionable';
 let taskListOpen = true;
 let sessionUsage = null;
-let refreshing = false, pendingRefresh = false, detailSequence = 0, lastSuccess = 0;
+const refreshing = new Set();
+const pendingRefresh = new Set();
+let detailSequence = 0, lastSuccess = 0;
 
 async function api(url) {
   const controller = new AbortController();
@@ -52,65 +55,69 @@ function notice(message) {
   $('notice').textContent = message || '';
 }
 
+function updateRefreshButton() {
+  const busy = refreshing.has(route().page);
+  $('refresh').disabled = busy;
+  if (busy) $('refresh').setAttribute('aria-busy','true');
+  else $('refresh').removeAttribute('aria-busy');
+}
+
 async function refresh() {
-  if (refreshing) {
-    pendingRefresh = true;
+  const page = route().page;
+  if (refreshing.has(page)) {
+    pendingRefresh.add(page);
     return;
   }
-  refreshing = true;
-  $('refresh').disabled = true;
-  $('refresh').setAttribute('aria-busy','true');
+  refreshing.add(page);
+  updateRefreshButton();
   try {
-    const page = route().page;
-    if (['sessions','automations'].includes(page)) {
+    if (page === 'knowledge') {
+      await loadKnowledge();
+    } else if (page === 'system') {
+      await loadSessionUsage();
+    } else if (['sessions','automations'].includes(page)) {
       renderPage();
       await window.ConsoleUI.refresh(true);
-      if (route().page !== page) return;
-      lastSuccess = Date.now();
-      notice('');
-      return;
-    }
-    if (['ledger','efficiency'].includes(page)) {
+    } else if (['ledger','efficiency'].includes(page)) {
       renderPage();
       const readAt = await window.LedgerUI.refresh(true);
-      if (!readAt || route().page !== page) return;
+      if (!readAt) return;
+    } else {
+      const next = await api('/api/snapshot');
+      snapshot = next;
+      $('nav-count').textContent = next.stats.tasks;
+      if (route().page !== page) return;
       lastSuccess = Date.now();
-      notice('');
+      notice(next.warnings.length ? `有 ${next.warnings.length} 项记录暂不可读取。任务中的文件异常会单独标记，其他记录仍可查看。` : '');
+      renderPage();
+      await loadDetail(false);
       return;
     }
-    const next = await api('/api/snapshot');
     if (route().page !== page) return;
-    snapshot = next; lastSuccess = Date.now();
-    $('nav-count').textContent = next.stats.tasks;
-    notice(next.warnings.length ? `有 ${next.warnings.length} 项记录暂不可读取。任务中的文件异常会单独标记，其他记录仍可查看。` : '');
-    renderPage();
-    if (route().page === 'tasks') await loadDetail(false);
-    if (route().page === 'knowledge') await loadKnowledge();
-    if (route().page === 'system') {
-      await loadSessionUsage();
-    }
+    lastSuccess = Date.now();
+    notice('');
   } catch (error) {
-    notice(`${error.message}。保留最后一次读取内容${lastSuccess ? '（'+date(lastSuccess)+'）' : ''}，可点击标题旁的刷新按钮重试。`);
+    if (route().page === page) notice(`${error.message}。保留最后一次读取内容${lastSuccess ? '（'+date(lastSuccess)+'）' : ''}，可点击标题旁的刷新按钮重试。`);
   } finally {
-    refreshing = false; $('refresh').disabled = false; $('refresh').removeAttribute('aria-busy');
-    if (pendingRefresh) {
-      pendingRefresh = false;
-      void refresh();
-    }
+    refreshing.delete(page);
+    updateRefreshButton();
+    if (pendingRefresh.delete(page) && route().page === page) void refresh();
   }
 }
 
 function renderPage() {
   const {page,id} = route();
   const consolePage = ['sessions','automations'].includes(page);
-  const titles = {ledger:['需求台账','查看制作、审核上传、投放和重试记录。'],efficiency:['效率分析','查看每条需求的总耗时和每种语言平均耗时。'],tasks:['任务与视频','查看制作进展、实际产物和仍需处理的问题。'],knowledge:['知识与调用','查找方法、同源参考和候选经验。'],system:['运行概况','查看已完成会话用量和模型分工。'],sessions:['会话总览','查看项目会话、制作阶段和产物。'],automations:['自动任务','查看本项目的巡检和完成盯办。']};
+  const titles = {ledger:['需求台账','查看制作、审核上传、投放和重试记录。'],efficiency:['效率分析','查看需求和单语种已记录的执行时间。'],tasks:['任务与视频','查看制作进展、实际产物和仍需处理的问题。'],knowledge:['知识与调用','查找方法、同源参考和候选经验。'],system:['运行概况','查看已完成会话用量和模型分工。'],sessions:['会话总览','查看项目会话、制作阶段和产物。'],automations:['自动任务','查看本项目的巡检和完成盯办。']};
   $('page-label').textContent = titles[page][0]; $('page-title').textContent = titles[page][0]; $('page-description').textContent = titles[page][1];
   $('content').hidden = consolePage;
   window.ConsoleUI.show(consolePage ? page : '',id);
   document.querySelectorAll('[data-nav]').forEach(a=>a.setAttribute('aria-current', a.dataset.nav===page ? 'page' : 'false'));
   if (['ledger','efficiency'].includes(page)) return window.LedgerUI.show(page,route().id);
-  if (!snapshot) return;
-  if (page==='tasks') renderTasks();
+  if (page==='tasks') {
+    if (snapshot) renderTasks();
+    else $('content').innerHTML = empty('正在读取任务记录…');
+  }
   if (page==='knowledge') renderKnowledge();
   if (page==='system') renderSystem();
 }
@@ -240,9 +247,10 @@ function setupPlayers() {
 }
 
 async function loadKnowledge() {
+  const scheduleRequest = api('/api/console/automations').catch(()=>null);
   catalog = await api('/api/knowledge');
   if(route().page==='knowledge') renderKnowledge();
-  const schedule = await api('/api/console/automations').catch(()=>null);
+  const schedule = await scheduleRequest;
   if(route().page!=='knowledge') return;
   const button = $('knowledge-summary-action');
   if(!button) return;
@@ -327,20 +335,20 @@ function renderKnowledgeList() {
 }
 
 function renderSystem() {
-  const s=snapshot, roles={text_recognition:'文字识别',image_editing:'图片处理',asr:'真实音频转写',audio_analysis:'音频理解',separation:'人声 / 背景分离',tts:'目标语言配音',video:'视频编辑'};
+  const routing=sessionUsage?.routing || {}, roles={text_recognition:'文字识别',image_editing:'图片处理',asr:'真实音频转写',audio_analysis:'音频理解',separation:'人声 / 背景分离',tts:'目标语言配音',video:'视频编辑'};
   if (!$('system-usage')) {
     $('content').innerHTML = `<div id="system-usage-summary" class="ledger-cards">
       <div id="system-codex-summary" class="ledger-card"><span>每个已完成会话的平均 Codex Token 用量（截尾）</span><strong>—</strong><small></small></div>
       <div id="system-kie-summary" class="ledger-card"><span>每个已完成会话的平均 KIE 花费（截尾）</span><strong>—</strong><small></small></div>
     </div><section class="panel system-usage-panel"><h2>已完成会话用量</h2>
       <div id="system-usage" class="table-wrap bounded-table" role="region" aria-label="已完成会话用量表" tabindex="0"></div>
-      <p class="quiet">截尾平均按各指标有效样本去掉最低及最高各 10%（向下取整）。不足 10 个时全量平均。语种数按整条需求去重，用量按会话记录。缓存命中属于输入，括号内为命中率。— 表示缺少记录。</p>
+      <p class="quiet">平均值按各指标的有效样本去掉最低 5% 和最高 10%（各自向下取整）。总量包含全部已记录用量。语种数按整条需求去重，用量按会话记录。缓存命中属于输入，括号内为命中率。— 表示缺少记录。</p>
     </section><div id="system-settings" class="system-grid"></div>`;
     renderSessionUsage();
   }
   const opened=new Set([...$('system-settings').querySelectorAll('details[open]')].map(node=>node.id));
   $('system-settings').innerHTML = `<details class="panel system-box" id="system-models" ${opened.has('system-models')?'open':''}>
-    <summary>模型分工</summary><div class="table-wrap"><table><tbody>${Object.entries(roles).map(([key,title])=>`<tr><th scope="row">${title}</th><td>${esc(s.routing[key] || '未配置')}</td></tr>`).join('')}</tbody></table></div>
+    <summary>模型分工</summary><div class="table-wrap"><table><tbody>${Object.entries(roles).map(([key,title])=>`<tr><th scope="row">${title}</th><td>${esc(routing[key] || (sessionUsage ? '未配置' : '读取中…'))}</td></tr>`).join('')}</tbody></table></div>
     </details>`;
 }
 
@@ -349,12 +357,16 @@ async function loadSessionUsage() {
     const next = await api('/api/session-usage');
     if (JSON.stringify(next)===JSON.stringify(sessionUsage)) return;
     sessionUsage=next;
-    if ($('system-usage')) renderSessionUsage();
+    if (route().page==='system') {
+      renderSystem();
+      renderSessionUsage();
+    }
   } catch (error) {
     if ($('system-usage') && !sessionUsage) {
       for (const status of $('system-usage-summary').querySelectorAll('small')) status.textContent='用量读取失败';
       $('system-usage').textContent=`用量读取失败。${error.message}`;
     }
+    throw error;
   }
 }
 
@@ -377,10 +389,13 @@ function renderSessionUsage() {
     : '正在读取会话用量…';
   const confirmed=sessions.filter(({kie})=>Number.isFinite(kie?.known) && !kie.unknown && !kie.ambiguous);
   const creditAverage=trimmedAverage(confirmed.map(({kie})=>kie.known));
+  const recordedCredits=sessions.map(({kie})=>kie?.known).filter(Number.isFinite);
+  const totalCredits=recordedCredits.reduce((total, credits)=>total+credits,0);
+  const creditSum=recordedCredits.length ? `共 ${format(totalCredits)} Credits（已知实扣） · ` : '';
   const summary=$('system-kie-summary');
   summary.querySelector('strong').textContent=creditAverage.average != null ? `${format(creditAverage.average)} Credits` : '—';
   summary.querySelector('small').textContent=sessionUsage
-    ? `${format(confirmed.length)} / ${format(sessions.length)} 个会话费用已确认 · ${format(creditAverage.count)} 个参与平均`
+    ? `${creditSum}${format(confirmed.length)} / ${format(sessions.length)} 个会话费用已确认 · ${format(creditAverage.count)} 个参与平均`
     : '正在读取会话用量…';
   const rows=sessions.map(({title,requirements=[],codex_total,codex_breakdown,kie})=>{
     const cost=!kie?'—':`${format(kie.known)}${kie.unknown?` · ${kie.unknown} 笔待确认`:''}${kie.ambiguous?` · ${kie.ambiguous} 笔未归属`:''}`;
@@ -392,7 +407,7 @@ function renderSessionUsage() {
       <td>${amount(output)}</td><td>${amount(cached_input)}${rate}</td><td>${cost}</td></tr>`;
   });
   node.innerHTML=`<table><thead><tr>${['会话','需求语种数','Codex Token 总计','输入','输出','缓存命中','KIE Credits'].map(label=>`<th scope="col">${label}</th>`).join('')}</tr></thead>
-    <tbody>${rows.join('') || `<tr><td colspan="7">${sessionUsage?'暂无符合统计条件的已完成会话':'正在读取会话用量…'}</td></tr>`}</tbody></table>`;
+    <tbody>${rows.join('') || `<tr><td colspan="7">${sessionUsage?.preparing?'后台正在封存已完成会话用量，稍后可手动刷新。':sessionUsage?'暂无符合统计条件的已完成会话':'正在读取会话用量…'}</td></tr>`}</tbody></table>`;
   node.scrollTop=scrollTop;
   node.scrollLeft=scrollLeft;
 }

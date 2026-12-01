@@ -34,13 +34,24 @@ def retry_upload(code, locale, spec, execute=False, root=ROOT, index=1):
                 'Reviewed package changed before timeout re-upload')
         attempts = outbox.get('upload_attempts', {}).get(key, [])
         limit = policy.get('max_additional_attempts', 2)
-        require(type(limit) is int and 0 < limit <= 2 and len(attempts) < limit, 'Upload retry limit reached; preserve the unresolved gap')
+        require(type(limit) is int and 0 < limit <= 2, 'Invalid automatic upload retry limit')
+        if len(attempts) >= limit:
+            grant = spec.get('one_time_retry', {})
+            require(len(attempts) == limit and spec.get('authority')
+                    and authority['authorization_ref'] != policy.get('authorization_ref')
+                    and all(authority['authorization_ref'] != attempt['authority']['authorization_ref'] for attempt in attempts)
+                    and grant == {'code': code, 'video_index': index, 'locale': locale,
+                                  'video_sha256': package['sha256'], 'attempt': len(attempts) + 2}
+                    and operation.get('attempt') == len(attempts) + 1,
+                    'Upload retry limit reached; preserve the unresolved gap unless a new, exact one-time user grant applies')
         require(not any(a['timeout_evidence'] == spec['timeout_evidence'] and a['timeout_sha256'] == file_hash(evidence)
                         for a in attempts), 'Record a new timeout observation for each attempt')
         record = {'locale': locale, 'operation_id': key, 'next_attempt': len(attempts) + 2,
                   'previous_operation': operation, 'authority': authority,
                   'timeout_evidence': spec['timeout_evidence'], 'timeout_sha256': file_hash(evidence),
                   'video_sha256': package['sha256'], 'recorded_at': utc_now()}
+        if len(attempts) >= limit:
+            record['one_time_retry'] = grant
         if execute:
             attempt_number = len(attempts) + 1
             outbox.setdefault('upload_attempts', {}).setdefault(key, []).append(record)

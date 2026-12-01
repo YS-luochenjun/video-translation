@@ -11,8 +11,9 @@ import math
 import re
 import sqlite3
 import uuid
+from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean, median
 from zoneinfo import ZoneInfo
@@ -83,6 +84,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requirements(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scopes(requirement_id TEXT NOT NULL, scope_id TEXT NOT NULL, observed_at TEXT NOT NULL,
+ data TEXT NOT NULL, PRIMARY KEY(requirement_id,scope_id));
+CREATE TABLE IF NOT EXISTS efficiency_snapshots(requirement_id TEXT NOT NULL, scope_id TEXT NOT NULL,
  data TEXT NOT NULL, PRIMARY KEY(requirement_id,scope_id));
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, requirement_id TEXT NOT NULL, video_id TEXT NOT NULL,
  locale TEXT NOT NULL, data TEXT NOT NULL);
@@ -517,35 +520,147 @@ class Ledger:
         from .benchmark import update
         return update(self)
 
-    def historical_timing(self, rows, metrics, at=None):
+    def efficiency_settings(self):
+        from .benchmark import read_object
+
+        config = read_object(self.root / 'config/ledger.json')
+        start = config.get('efficiency_start_date')
+        return (date.fromisoformat(start) if start else None,
+                ZoneInfo(config.get('efficiency_timezone') or config.get('timezone') or 'America/Los_Angeles'))
+
+    @staticmethod
+    def efficiency_scope(rows, start, zone):
+        if start is None:
+            return rows
+
+        def request_date(row):
+            code = re.fullmatch(r'[A-Za-z][A-Za-z0-9]*-(\d{8})-\d+', row['code'])
+            if code:
+                try:
+                    return datetime.strptime(code[1], '%Y%m%d').date()
+                except ValueError:
+                    pass
+            at = seconds(row.get('platform_created_at') or row.get('received_at'))
+            return datetime.fromtimestamp(at, zone).date() if at is not None else date.min
+
+        return [row for row in rows if request_date(row) >= start]
+
+    def daily_production(self, rows, at, start, zone, recent_days=7):
+        clock = seconds(at)
+        today = datetime.fromtimestamp(clock, zone).date()
+        first_day = start or (today - timedelta(days=recent_days - 1))
+        counts = {first_day + timedelta(days=offset): 0 for offset in range((today - first_day).days + 1)}
+        targets = {}
+        for row in rows:
+            if not row.get('countable'):
+                continue
+            reused = {(item['video_id'], item['locale']) for item in row.get('reuses', [])}
+            earliest = seconds(row.get('platform_created_at')) if row.get('origin') == 'fireplay' else None
+            targets[row['id']] = {(video['video_id'], locale): (video.get('source_sha256'), earliest)
+                                  for video in row['scope'] for locale in video['targets']
+                                  if (video['video_id'], locale) not in reused}
+        for task in self.task_rows():
+            target = targets.get(task['requirement_id'], {}).get((task['video_id'], task['locale']))
+            if target is None or task.get('source_sha256') != target[0]:
+                continue
+            candidates = [seconds(task.get('first_complete_at')), seconds((task.get('first_timing') or {}).get('finished_at'))]
+            completed = min((value for value in candidates if value is not None), default=None)
+            if completed is None or completed > clock or (target[1] is not None and completed < target[1]):
+                continue
+            day = datetime.fromtimestamp(completed, zone).date()
+            if day in counts:
+                counts[day] += 1
+        return {'timezone': zone.key, 'days': [{'date': day.isoformat(), 'count': count}
+                                               for day, count in reversed(list(counts.items()))]}
+
+    def historical_timing(self, rows, metrics, at=None, execution_windows=None, historical_cutoff=None):
+        from .benchmark import execution_time, recorded_waits
+
         clock = seconds(at or now())
         zone = ZoneInfo(metrics['timezone'])
         days = {day['date'] for day in metrics['daily']}
-
-        def completed_span(start, finish):
-            start, finish = seconds(start), seconds(finish)
-            if (start is not None and finish is not None and start <= finish <= clock
-                    and str(datetime.fromtimestamp(finish, zone).date()) in days):
-                return finish - start
-            return None
-
         eligible = {row['id']: row for row in rows if row.get('countable') is not False and not row.get('time_exclusion')}
-        requests = []
-        for row in eligible.values():
-            finished = row.get('scope_first_complete_at')
-            started = row.get('scope_first_started_at') or row.get('first_started_at')
-            span = completed_span(started, finished)
-            if span is not None:
-                language_count = target_language_count(row['scope'])
-                requests.append({'id': row['id'], 'code': row['code'], 'started_at': started,
-                                 'finished_at': finished, 'seconds': span, 'task_count': row['task_count'],
-                                 'language_count': language_count,
-                                 'seconds_per_language': span / language_count if language_count else None})
-        return {
-            'request_mean_seconds': mean(item['seconds'] for item in requests) if requests else None,
-            'request_median_seconds': median(item['seconds'] for item in requests) if requests else None,
-            'requests': sorted(requests, key=lambda item: seconds(item['finished_at']), reverse=True),
-        }
+
+        requests, pending = [], []
+        with self.connection() as db:
+            for row in eligible.values():
+                key = (row['id'], row['scope_id'])
+                frozen = db.execute('SELECT data FROM efficiency_snapshots WHERE requirement_id=? AND scope_id=?',
+                                    key).fetchone()
+                if frozen:
+                    sample = json.loads(frozen['data'])
+                    sample.pop('cutoff_at')
+                    finish = seconds(sample['finished_at'])
+                    if finish <= clock and str(datetime.fromtimestamp(finish, zone).date()) in days:
+                        requests.append(sample)
+                    continue
+                finished = row.get('scope_first_complete_at')
+                started = row.get('scope_first_started_at') or row.get('first_started_at')
+                start, finish = seconds(started), seconds(finished)
+                if (start is None or finish is None or not start <= finish <= clock
+                        or str(datetime.fromtimestamp(finish, zone).date()) not in days):
+                    continue
+                video_languages = {video['video_id']: len(set(video['targets']))
+                                   for video in row['scope'] if video['targets']}
+                groups = Counter(video_languages.values())
+                cutoff = finish
+                if row.get('origin') == 'fireplay':
+                    platform = row.get('platform') or {}
+                    cutoff = None
+                    if delivery_complete(row):
+                        verified = seconds(platform.get('platform_read_at') or platform.get('checked_at'))
+                        first = seconds(platform.get('first_verified_at'))
+                        cutoff = min((value for value in (verified, first) if value is not None and value >= finish),
+                                     default=None)
+                sample = {'id': row['id'], 'code': row['code'], 'started_at': started,
+                          'finished_at': finished, 'execution_seconds': None,
+                          'language_groups': [{'video_count': videos, 'language_count': languages}
+                                              for languages, videos in sorted(groups.items(), reverse=True)],
+                          'seconds_per_language': None}
+                if execution_windows is None or cutoff is None or not finish <= cutoff <= clock or not groups:
+                    requests.append(sample)
+                    continue
+                events = db.execute("""SELECT kind,data,occurred_at,recorded_at FROM events
+                    WHERE requirement_id=? AND kind IN ('block','resume')
+                    ORDER BY COALESCE(occurred_at,recorded_at),rowid""", (row['id'],)).fetchall()
+                pending.append((key, row, sample, video_languages, events, start, finish, cutoff))
+
+        snapshots = []
+        for key, row, sample, video_languages, events, start, finish, cutoff in pending:
+            if historical_cutoff is not None and row.get('origin') == 'fireplay':
+                cutoff = historical_cutoff(row, finish, cutoff)
+            turns, video_turns = execution_windows(row, cutoff)
+            waits = recorded_waits(events, row['scope_id'], start, cutoff)
+            elapsed = execution_time(turns, waits, start, cutoff)
+            sample['execution_seconds'] = elapsed
+            if len(video_languages) == 1 and elapsed is not None:
+                sample['seconds_per_language'] = elapsed / sum(video_languages.values())
+            elif len(video_languages) > 1 and 'video:1' in video_languages:
+                durations = [(execution_time(video_turns.get(video, ()), waits, start, cutoff), count)
+                             for video, count in video_languages.items() if video != 'video:1']
+                if all(duration is not None for duration, _ in durations):
+                    sample['seconds_per_language'] = mean(duration / count for duration, count in durations)
+            snapshots.append((*key, packed({**sample, 'cutoff_at': datetime.fromtimestamp(cutoff, timezone.utc).isoformat()})))
+
+        if snapshots:
+            with self.connection(True) as db:
+                db.executemany('INSERT OR IGNORE INTO efficiency_snapshots VALUES(?,?,?)', snapshots)
+                for requirement, scope, _ in snapshots:
+                    saved = json.loads(db.execute('SELECT data FROM efficiency_snapshots WHERE requirement_id=? AND scope_id=?',
+                                                  (requirement, scope)).fetchone()['data'])
+                    saved.pop('cutoff_at')
+                    requests.append(saved)
+        def trimmed(field):
+            values = sorted(item[field] for item in requests if item[field] is not None)
+            total = len(values)
+            retained = values[total // 20:total - total // 10]
+            return retained, {'seconds': mean(retained) if retained else None, 'count': len(retained), 'total': total}
+
+        totals, execution_average = trimmed('execution_seconds')
+        _, language_average = trimmed('seconds_per_language')
+        return {'execution_average': execution_average, 'language_average': language_average,
+                'execution_median_seconds': median(totals) if totals else None,
+                'requests': sorted(requests, key=lambda item: seconds(item['finished_at']), reverse=True)}
 
     def benchmark(self, rows=None, at=None):
         from .benchmark import report

@@ -44,7 +44,7 @@ def upload_metadata(record, spec, defaults, publication, attribution, source_nam
         return {'display_name': f'{source_name}-{locale}',
                 'tags': list(dict.fromkeys([locale, product] +
                          (['二创'] if attribution.get('creation_type') == 'derivative' else [])))}
-    require(policy.get('version') == 1 and policy.get('authority') == 'user' and
+    require(policy.get('version') in (1, 2) and policy.get('authority') == 'user' and
             policy.get('authorization_ref'), 'Unsupported video upload metadata policy')
     metadata = spec.get('material_metadata') or {}
     category = _optional_name_part(metadata.get('category'), r'[^\r\n\t]{1,80}')
@@ -63,6 +63,21 @@ def upload_metadata(record, spec, defaults, publication, attribution, source_nam
     tags = [locale, product, record.get('code')]
     if attribution.get('creation_type') == 'derivative':
         tags.append(defaults['designer_selection']['tag'])
+    if policy['version'] >= 2:
+        requesters = record.get('snapshot', {}).get('row', {}).get('requesterIds') or []
+        pid_map = metadata.get('requester_pid_map') or {}
+        if isinstance(pid_map, dict) and pid_map:
+            tags.extend(_optional_name_part(pid_map.get(identifier), r'[A-Za-z0-9]+')
+                        for identifier in requesters)
+        elif len(requesters) <= 1:
+            tags.append(pid)
+        if designer_ids:
+            did_map = metadata.get('designer_did_map') or {}
+            if isinstance(did_map, dict):
+                tags.extend(_optional_name_part(did_map.get(identifier), r'D[0-9][A-Za-z0-9]*')
+                            for identifier in designer_ids)
+        else:
+            tags.extend(dids.split('+'))
     tags = [tag.strip() for tag in tags if isinstance(tag, str) and tag.strip()]
     require(all(_english_tag(tag) for tag in tags), 'All video upload tags must be English')
     fields = {'language': locale, 'category': category.strip(), 'pid': pid,
@@ -132,7 +147,9 @@ def attribution_instruction():
             '用requirement_field_options_query(include_members=true,member_ids=真实assigneeIds)查询并完整翻页；'
             '空目录或部分目录不表示没有设计师，继续按真实组/当前执行人查询或查看Fireplay原生页面，不要求用户提供DID/用户ID。'
             '回传spec可附designer_receipt实际成员响应，项目按feishuUserId/username核对后采用用户已授权的真实ID归属路径；'
-            '标题DID、品类、PID或英文产品tag无法核验时省略该字段，继续回传；已核验的实际设计师归属仍写入。'
+            '查询需求提出人requesterIds对应的真实运营PID，以及排除上述开发人员后的每位设计师真实DID；'
+            '回传material_metadata可附pid、requester_pid_map与designer_did_map及证据，PID和每个DID分别打tag。'
+            '标题DID、品类、PID、DID或英文产品tag无法核验时省略对应字段，继续回传；已核验的实际设计师归属仍写入。'
             '若已有真实DID映射也可使用命名归属。同一原片同批已入库且归属相同的素材，默认fireplay-dispatch合并归属写入并逐项读回。'
             '归属写入遵守实际接口的预览/执行及权限合同，读回designerIds和二创状态，不能把预览算成功。')
 

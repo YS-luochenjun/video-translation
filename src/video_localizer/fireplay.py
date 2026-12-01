@@ -8,7 +8,9 @@ from __future__ import annotations
 import base64
 import re
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -404,7 +406,8 @@ def register(code, spec, decision=None, root=ROOT):
                     'Completed-request repair needs the explicit user repair instruction')
             pending = pending or completed_repair_pending(
                 previous, path.parent, Path(root), decision.get('repair_video_indices'),
-                decision.get('repair_locale'), decision.get('repair_locales'))
+                decision.get('repair_locale'), decision.get('repair_locales'),
+                decision.get('repair_packages'))
         if decision.get('continue_unsubmitted_outputs') is True:
             boxes = {p.name: read_json(p) for p in path.parent.glob('return-*.json')}
             pending = pending or any(
@@ -581,6 +584,21 @@ def _missing_youtube_source(record, video, result, root, settings):
     return packet
 
 
+def _transfer_source(url, destination, root, fetch):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as temporary:
+        staged = Path(temporary) / destination.name
+        fetch(url, staged)
+        digest = file_hash(staged)
+        if destination.exists() and file_hash(destination) != digest:
+            destination = destination.with_name(f'{destination.stem}-verified-{digest}{destination.suffix}')
+        if destination.exists():
+            require(file_hash(destination) == digest, 'Existing source bytes differ from the verified download')
+        else:
+            staged.replace(destination)
+    return {'path': destination.relative_to(root).as_posix(), 'sha256': digest, 'url': url}
+
+
 def source(code, receipt=None, index=1, download=False, root=ROOT):
     from .kie import download as fetch, public_url
     from .media import probe
@@ -660,21 +678,31 @@ def source(code, receipt=None, index=1, download=False, root=ROOT):
             local = inside(root, f'work/runs/{source_folder}/fireplay-source{suffix}')
             if video.get('source'):
                 local = inside(root, video['source']['path'])
-                require(file_hash(local) == video['source']['sha256'], 'Downloaded source changed')
+                require(local.is_file() and file_hash(local) == video['source']['sha256'],
+                        'Downloaded source changed or is missing')
             else:
-                # A completed fetch survives a crash before journaling. Probe it,
-                # then bind its bytes; never use a partial download as a video.
-                if not local.exists():
+                transfer = video.get('source_transfer')
+                if transfer and transfer['url'] == url:
+                    local = inside(root, transfer['path'])
+                    require(local.is_file() and file_hash(local) == transfer['sha256'],
+                            'Recover the exact original because the transferred source changed or is missing')
+                else:
                     if pin:
                         from .fireplay_pinterest import download_video
-                        download_video(url, local)
+                        fetch_original = download_video
                     elif video.get('attachment'):
-                        fetch(url, local, fixed_https_origin=ATTACHMENT_HOST)
+                        fetch_original = partial(fetch, fixed_https_origin=ATTACHMENT_HOST)
                     else:
-                        fetch(url, local)
+                        fetch_original = fetch
+                    transfer = _transfer_source(url, local, root, fetch_original)
+                    local = inside(root, transfer['path'])
+                source_digest = transfer['sha256']
                 if video.get('attachment'):
                     require(local.stat().st_size == video['attachment']['size'],
                             'Downloaded bytes differ from the Fireplay video attachment')
+                if video.get('source_transfer') != transfer:
+                    video['source_transfer'] = transfer
+                    write_json(path, record)
                 metadata = probe(local)
                 resolved = video.get('resolved') or video.get('pin_media', {})
                 require(not resolved.get('duration') or abs(metadata['duration'] - resolved['duration']) < 1,
@@ -706,7 +734,8 @@ def source(code, receipt=None, index=1, download=False, root=ROOT):
                             'resource_id': resolved['source_resource_id'], 'bytes': local.stat().st_size,
                             'reported_dimensions': [resolved['width'], resolved['height']],
                             'actual_dimensions': [metadata['width'], metadata['height']], 'reviewed_at': utc_now()}
-                video['source'] = {'path': local.relative_to(root).as_posix(), 'sha256': file_hash(local),
+                require(file_hash(local) == source_digest, 'Source changed during verification')
+                video['source'] = {'path': local.relative_to(root).as_posix(), 'sha256': source_digest,
                                    'duration': metadata['duration'], 'width': metadata['width'], 'height': metadata['height']}
         write_json(path, record)
     return status(code, root)
@@ -791,6 +820,10 @@ def chat(code, receipt=None, index=1, dispatch=False, root=ROOT, *, release_rese
                              '按需读取原片接入专题，交付阶段读取 fireplay-publication.md 与 fireplay-publication-metadata.md，'
                              f'运行 doctor，并用验证通过的Python执行 fireplay-status {code}。'
                              '不能仅回复尚未完成、声称无工具而不实际尝试，或因为建聊回执尚在登记就结束首轮。'
+                             '\n按常规广告本地化制作，结合游戏玩法、虚构故事或情景演绎的实际语境，忠实翻译剧中对白、画面文字与宣传文案。'
+                             '游戏战斗、角色遇险和剧情冲突按同一流程处理，保留原有镜头和剧情。'
+                             '按 agent/contracts/workflow-source.md 使用来源与哈希已核验的完整原片，保留整条镜头顺序与源时间轴。'
+                             '已下载原片保持只读，处理在派生副本上完成。发现来源不符或实际制作限制时，保留完整原片并记录具体缺口。'
                              + parallel_instruction(root, legacy=per_requirement) +
                              (reuse_instruction if per_requirement and linked_rework else '') +
                              ('' if per_requirement else
@@ -902,7 +935,8 @@ def start(code, authority, index=1, root=ROOT):
                     'next': 'Known production runs are retired or missing. Inspect maintenance receipts and delivery packages; never recreate them as fresh work.'}
         require(video.get('source'), 'Download and probe the original first')
         original = inside(root, video['source']['path'])
-        require(file_hash(original) == video['source']['sha256'], 'Source changed before batch creation')
+        require(original.is_file() and file_hash(original) == video['source']['sha256'],
+                'Recover the exact original because the source changed or is missing before batch creation')
         batch_id = video['title']
         batch_path = Path(root) / 'state/batches' / (batch_id + '.json')
         reuse_preflight = None
@@ -974,8 +1008,9 @@ def start(code, authority, index=1, root=ROOT):
         for name, language in zip(members, selected_targets):
             run = Path(root) / 'runs' / name
             if not run.exists():
-                workflow.create_run(original, language, record['snapshot']['brief'].get('description') or '完整翻译广告', name)
-            require(read_json(run / 'run.json')['source_sha256'] == video['source']['sha256']
+                workflow.create_run(original, language, record['snapshot']['brief'].get('description') or '完整翻译广告',
+                                    name, source_url=video['source_url'])
+            require(workflow.verified_source(run)[1] == video['source']['sha256']
                     and read_json(run / 'inputs/request.json')['target_language'] == language, 'Incomplete or mismatched language run; inspect before recovery')
             write_json(run / 'inputs/fireplay.json', {'code': code, 'requirement_id': record['requirement_id'],
                        'content_version': record['content_version'], 'video_index': index, 'chat': video['chat'],
@@ -1189,16 +1224,19 @@ def prepare_return(code, spec, root=ROOT):
                     'An outbox already exists with different attribution; preserve and reconcile it first')
             if old['packages'] == packages:
                 return old
+            pending_replacement = (old.get('settled_locale_repair')
+                                   and old['revision_history'][-1]['authorization'] == spec.get('repair_revision'))
             if (not old.get('operations') and not old.get('upload_attempts')
-                    and old.get('state') == 'ready' and old['pending_locales'] == pending
+                    and old.get('state') == 'ready' and (old['pending_locales'] == pending or pending_replacement)
                     and [(p['video_index'], p['locale'], p['file'], p['sha256'], p['manifest_sha256'])
                          for p in old['packages']]
                     == [(p['video_index'], p['locale'], p['file'], p['sha256'], p['manifest_sha256'])
                         for p in packages]):
                 archive = path.parent / 'revisions' / ('return-metadata-' + object_hash(old) + '.json')
                 write_json(archive, old)
-                write_json(path, value)
-                return value
+                corrected = {**old, 'packages': packages} if pending_replacement else value
+                write_json(path, corrected)
+                return corrected
             if spec.get('unsent_transport_revision'):
                 from .fireplay_transport import reroute_unsent
                 return reroute_unsent(path, old, value, spec['unsent_transport_revision'], Path(root))
@@ -1900,11 +1938,17 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
             actual = {m['id'] for m in row.get('materials', [])}
             expected = set(operation['arguments']['items'][0]['material_ids'])
             require(expected.issubset(actual), 'Platform read-back does not contain all submitted materials')
-            if operation.get('tool') == 'requirement_replace_materials':
-                replaced = _settled_repair_materials(outbox['settled_locale_repair'])
-                require(actual == expected and actual.isdisjoint(replaced.values()),
-                        'Platform read-back still contains the replaced material')
             record = _record(code, root)
+            if operation.get('tool') == 'requirement_replace_materials':
+                from .fireplay_submission import bound_materials
+
+                replaced = _settled_repair_materials(outbox['settled_locale_repair'])
+                siblings = {item['material_id'] for video in record['videos'] if video['index'] != index
+                            for item in bound_materials(record, video, root)}
+                require(actual.isdisjoint(replaced.values()),
+                        'Platform read-back still contains the replaced material')
+                require(actual == expected | siblings,
+                        'Platform read-back differs from the replacement and retained source bindings')
             require(verification.get('serverTime') and
                     datetime.fromisoformat(verification['serverTime'].replace('Z', '+00:00')) >=
                     datetime.fromisoformat(operation['dispatched_at']),

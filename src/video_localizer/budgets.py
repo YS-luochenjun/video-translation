@@ -370,12 +370,17 @@ def _refresh(record, root):
                         old['run'] != name and not (receipt and receipt == old.get('receipt'))):
                     key = object_hash({'receipt': receipt}) if receipt else object_hash({'run': name, 'job': job['id']})
             row = record['reservations'].setdefault(key, {'run': name, 'job': job['id'],
-                    'estimate': job.get('estimated_credits', record['credit_limit']), 'imported': True})
+                    'estimate': job.get('estimated_credits', record['credit_limit']), 'imported': True,
+                    'created_at': job.get('created_at')})
             amount = reserved_credits(job, row['estimate'])
             if row['run'] != name:
                 amount = max(amount, row.get('reserved_credits', amount))
-            row.update(reserved_credits=amount,
-                       actual_credits=job.get('credits_consumed'), state=job.get('state'), receipt=receipt)
+            actual = job.get('credits_consumed')
+            if actual is None:
+                row.pop('actual_credits_at', None)
+            elif row.get('actual_credits') != actual or not row.get('actual_credits_at'):
+                row['actual_credits_at'] = job.get('last_checked_at') or utc_now()
+            row.update(reserved_credits=amount, actual_credits=actual, state=job.get('state'), receipt=receipt)
             if receipt:
                 receipts[receipt] = key
 

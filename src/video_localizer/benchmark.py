@@ -129,6 +129,40 @@ def total(intervals):
     return round(sum(b-a for a, b in intervals), 3)
 
 
+def recorded_waits(rows, scope_id, lower, upper):
+    waits = []
+    wait_started = None
+    for row in rows:
+        data = json.loads(row['data'])
+        if data.get('scope_id') and data['scope_id'] != scope_id:
+            continue
+        at = seconds(row['occurred_at'] or row['recorded_at'])
+        if at is None or at > upper:
+            continue
+        if row['kind'] == 'block' and wait_started is None:
+            wait_started = at
+        elif row['kind'] == 'resume' and wait_started is not None:
+            waits.append((wait_started, at))
+            wait_started = None
+    if wait_started is not None:
+        waits.append((wait_started, upper))
+    return merge(waits, lower, upper)
+
+
+def execution_time(turns, waits, lower, upper):
+    intervals = []
+    for start, end, pauses in turns:
+        start, end = max(start, lower), min(end, upper)
+        if start >= end:
+            continue
+        for begin, stop in merge(waits + pauses, start, end):
+            intervals.append((start, begin))
+            start = stop
+        intervals.append((start, end))
+    intervals = merge(intervals, lower, upper)
+    return total(intervals) if intervals else None
+
+
 def timing(sample, events, clock):
     clock = min(clock, seconds(sample.get('tracking_ended_at')) or clock)
     lower = seconds(sample['received_at'])

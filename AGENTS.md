@@ -4,6 +4,8 @@
 
 长合同保留总入口及章节链接，专题正文按当前阶段读取。`work-packet.stage_focus.stage_contracts` 指出阶段专题，`audio_contracts` 指出有人声时的声音专题。新接单先读收件、选路和适用通用门禁，执行到新的阶段或触发预算、故障、回传、返工及保全时继续读取相应专题。已有正文读过且哈希一致时复用，不重复展开全套文档。总入口、专题、配置和历史证据之间的引用须保持有效。
 
+游戏、故事或情景演绎广告按实际语境走常规本地化，以来源已验证的完整原片为制作与返工基准。见[原片保全与广告语境](agent/contracts/workflow-source.md#1-收件)。
+
 **画面翻译必须原位替换**：先清除原语言文字（含描边、阴影和进出场残影），再在原位置按原字号/视觉大小、字体风格、字重、颜色、描边及运动写入译文。源字幕逐词/短语弹出时，目标字幕也按原弹出方式并结合实际目标配音重建，不能整句静态代替；阿语保持RTL词序及完整连写。原文和译文不得同时存在；保留英文另加底部小字幕属于路线错误，不能按普通瑕疵或best_available放行。目标脚本字体适配及实际审查按[原位替换政策](knowledge/rules/in-place-text-replacement-v2.md)执行。
 
 ## 每次制作
@@ -50,7 +52,7 @@
 
 用户最新固定提交：**入素材库 → 共享需求组并请求YouTube自动上传 → 英文语言/产品/需求编号tag → 按当前上传命名规则命名 → 绑定当前需求**。执行人中除罗晨钧、邹彬外的人员填为设计师，标记二创并追加英文derivative tag；Agent自行查询Fireplay真实成员，已核验用户ID可直接采用，不向用户索要DID；无其他人员才可留空，见[设计师归属规则](knowledge/rules/fireplay-designer-attribution-v3.md)。config/fireplay-youtube-routing.json采用platform_managed：普通MCP按平台路由，不强制账号截图或任务组核验，不因后台组显示卡住合格成片。仍核验真实入库、共享、名称、标签及绑定，unknown恢复原请求；真实上传超时按持续授权有界重传并保留原记录，已知资源/素材复用ID、不重入库。有限预算/返工内做到最好的正式完整outputs可带普通不合格提交；fireplay-publication-review记录best_available及实际影响，内部revise、评分和普通瑕疵数量不单独阻断。大面积撕裂、无法观看、严重主体损坏、漏译、缺必需配音或有效质量异议仍阻断对应版本，不改写内部质量。partial:true仅作中间批次，保留pending_locales并持续补交。[全部原片及全部目标语种](knowledge/rules/fireplay-complete-delivery-v3.md)核验入库、共享、标签与绑定后，按[需求状态流程](agent/workflows/fireplay-intake.md#需求状态)更新为已完成并读回，随后执行fireplay-close。投放由平台流程处理。保留旧操作/绑定历史。全项受理绑定后经验收尾，YouTube进度/排队/限额/向量化交平台；账号或组额度不足、暂未创建YouTube任务也不阻塞结案，不等待额度、不催办；不为缺链接重传、替换或删除；保留旧异常，不冒称已修正或改整个账号组。完整政策见config/fireplay-publication.json及[提交知识](knowledge/rules/fireplay-completion-recovery-v5.md)。
 
-后续视频上传的命名/tag以用户2026-11-18规则及`config/fireplay-intake.json.publication.upload_metadata`为准：素材名（YouTube标题）为“语言 品类 PID DID 需求编号”，空格分隔，日期与序号直接使用需求编号；多原片在末尾编号后加-N。tag全部英文，含语言、1至2词产品、完整需求编号；二创tag改用derivative，归属及二创属性保留。当前命名和英文标签规则详见[上传命名与标签](agent/workflows/fireplay-intake.md#上传命名与标签)。Agent查询真实品类、PID、DID和产品标签并保留来源。查不到的命名字段或产品标签留空，继续上传。已核验的实际设计师归属照常写入。已发起外部操作的冻结回传批次和历史素材按原身份恢复，不因本次规则重传或改名；仅适用于视频。
+后续视频上传的命名/tag以`config/fireplay-intake.json.publication.upload_metadata`为准：素材名（YouTube标题）为“语言 品类 PID DID 需求编号”，空格分隔，日期与序号直接使用需求编号；多原片在末尾编号后加-N。tag全部英文，含语言、1至2词产品、完整需求编号、提出需求的运营PID及执行人中排除罗晨钧、邹彬后的各设计师DID；每个已核验的身份编号独立打tag，二创追加derivative。当前命名和标签规则详见[上传命名与标签](agent/workflows/fireplay-intake.md#上传命名与标签)。Agent查询真实品类、PID、DID和产品标签并保留来源。查不到的命名字段或可选tag省略，继续上传。已核验的实际设计师归属照常写入。已发起外部操作的冻结回传批次和历史素材按原身份恢复，不因本次规则重传或改名；仅适用于视频。
 
 ## 数据、知识与维护
 

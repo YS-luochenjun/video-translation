@@ -5,6 +5,13 @@ window.LedgerUI = (() => {
   const h = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const dt = v => v ? new Date(v).toLocaleString('zh-CN',{timeZone:'America/Los_Angeles',hour12:false}) : '未记录';
   const duration = n => n == null ? '未记录' : Math.abs(n)<3600 ? `${(n/60).toFixed(0)} 分钟` : `${(n/3600).toFixed(1)} 小时`;
+  const executionDuration = value => {
+    if (value == null) return '未记录';
+    const halfMinutes = Math.round(value/30);
+    const hours = Math.floor(halfMinutes/120);
+    const minutes = (halfMinutes%120)/2;
+    return hours ? `${hours} 小时${minutes ? ` ${minutes} 分` : ''}` : `${minutes} 分`;
+  };
   const progressLabels = {done:'已完成',active:'进行中',blocked:'阻塞',waiting:'待开始'};
   const queueLabels = {ready:'可派发',waiting:'等名额',preparing:'待准备或核对'};
   const platformLabels = {not_started:'未开始',in_progress:'进行中',pending_upload:'待上传',completed:'已完成',done:'已完成',cancelled:'已取消'};
@@ -59,6 +66,16 @@ window.LedgerUI = (() => {
       <p class="quiet">基于本地名额记录及最近巡检的待派发清单 · ${dt(capacity.observed_at)}</p>`;
   }
 
+  function renderDailyProduction(production) {
+    const panel=el('ledger-daily-production');
+    const days=production?.days || [];
+    const zone=production?.timezone === 'Asia/Shanghai' ? '北京时间' :
+      production?.timezone === 'America/Los_Angeles' ? '洛杉矶时间' : production?.timezone;
+    panel.innerHTML=`<summary><strong>每日制作视频数</strong>${days.length ? ` · 今日 ${h(days[0].count)} 个` : ''}</summary>
+      <ul class="ledger-daily-counts">${days.map(day=>`<li><time datetime="${h(day.date)}">${h(day.date.slice(5))}</time><strong>${h(day.count)} 个</strong></li>`).join('')}</ul>
+      <p class="quiet">${h(zone || '')} · 每条原片的每个语言版本按首次成片计 1 个，不含复用或重复返工。</p>`;
+  }
+
   function show(page,id='') {
     if (page !== currentPage) retries = null;
     currentPage=page;selected=id;
@@ -77,7 +94,7 @@ window.LedgerUI = (() => {
       </div>
       <p id="ledger-health" class="ledger-warning" role="status" hidden></p>
       ${page==='ledger'?'<section id="ledger-capacity" class="panel ledger-capacity" aria-label="制作并发"><span class="quiet">正在读取制作并发…</span></section>':''}
-      <div id="ledger-metrics"></div><div id="ledger-body"></div>
+      <div id="ledger-metrics"></div>${page==='ledger'?'<details id="ledger-daily-production" class="panel ledger-daily-production"><summary>每日制作视频数</summary></details>':''}<div id="ledger-body"></div>
       <dialog id="ledger-detail" class="ledger-detail" aria-labelledby="ledger-detail-title"></dialog>
     </div>`;
     el('ledger-detail').addEventListener('close',()=>{
@@ -112,9 +129,11 @@ window.LedgerUI = (() => {
       if (el('ledger-root')!==root || requestId!==listSequence) return;
       data=result;
       const {collector,sync,metrics,cohort}=result;
+      if (el('ledger-days')) el('ledger-days').hidden=Boolean(result.efficiency_start_date);
       const incidents=result.requirements.filter(row=>row.time_exclusion);
       el('ledger-meta-content').innerHTML=`<p><strong>${h(cohort.label || '项目台账')}</strong></p>
-        ${cohort.started_at?`<p>统计起点 ${dt(cohort.started_at)}</p>`:''}
+        ${result.efficiency_start_date?`<p>按需求日期，自 ${h(result.efficiency_start_date)} 起（含当天）</p>`
+          : cohort.started_at?`<p>统计起点 ${dt(cohort.started_at)}</p>`:''}
         <p>${collector.error?'采集异常 · 最近成功':collector.alive?'本地同步':'已保存快照'} ${dt(sync.last_success_at)}</p>
         ${sync.warning_count?`<p>${sync.warning_count} 项读取提示</p>`:''}
         ${incidents.length?`<ul>${incidents.map(row=>`<li><a href="#ledger/${encodeURIComponent(row.id)}">${h(row.code)}</a>
@@ -122,6 +141,7 @@ window.LedgerUI = (() => {
       el('ledger-health').hidden=true;
       if(page==='ledger') {
         renderCapacity(result.source_capacity);
+        renderDailyProduction(result.daily_production);
         const counted=result.requirements.filter(row=>row.countable);
         const productionCount=counted.reduce((total,row)=>total+row.output_count,0);
         const uploadCount=counted.reduce((total,row)=>total+(row.upload_count ?? row.platform?.verified ?? 0),0);
@@ -369,12 +389,13 @@ window.LedgerUI = (() => {
 
   function renderEfficiency() {
     const timing = data.historical_timing;
-    const totals = [['首次完整输出',data.metrics.completed_in_period,`最近 ${data.metrics.days} 天`]];
-    const average = trimmedAverage(timing.requests.map(row=>row.seconds));
-    if (timing.requests.length) totals.push(
-      ['需求平均制作耗时（截尾）',duration(average.average),`${average.count} / ${average.total} 条需求样本参与平均`],
-      ['需求制作耗时中位数',duration(timing.request_median_seconds),`${timing.requests.length} 条需求样本`]
-    );
+    const {execution_average:demand,language_average:average}=timing;
+    const totals = [
+      ['首次完整输出',data.metrics.completed_in_period,data.efficiency_start_date?`${data.efficiency_start_date} 起`:`最近 ${data.metrics.days} 天`],
+      ['需求总用时平均',executionDuration(demand.seconds),`${demand.count} / ${demand.total} 条需求样本`],
+      ['需求总用时中位数',executionDuration(timing.execution_median_seconds),`${demand.count} / ${demand.total} 条需求样本`],
+      ['每语种平均',executionDuration(average.seconds),`${average.count} / ${average.total} 条需求样本`]
+    ];
     el('ledger-metrics').innerHTML = cards(totals);
     const body=el('ledger-body');
     const oldTable=el('timing-table');
@@ -383,17 +404,17 @@ window.LedgerUI = (() => {
     const tableFocused=oldTable===document.activeElement;
     const legacyExpanded=el('legacy-benchmark')?.open;
     const stagesExpanded=el('legacy-stage-details')?.open;
-    const headings=['需求','开始','首次完整输出','总耗时','语种数','每种语言平均耗时'];
+    const headings=['需求','需求用时','原片 × 语种','每语种平均'];
     const rows=timing.requests.map(row=>`<tr><td><a href="#ledger/${encodeURIComponent(row.id)}">${h(row.code)}</a></td>
-      <td>${dt(row.started_at)}</td><td>${dt(row.finished_at)}</td><td>${duration(row.seconds)}</td>
-      <td>${row.language_count || '—'}</td><td>${duration(row.seconds_per_language)}</td></tr>`);
+      <td>${executionDuration(row.execution_seconds)}</td>
+      <td>${row.language_groups.map(group=>`${group.video_count} × ${group.language_count}`).join(' + ') || '—'}</td>
+      <td>${executionDuration(row.seconds_per_language)}</td></tr>`);
     body.innerHTML=`<section class="panel timing-panel">
-      <h2>已完成需求耗时</h2>
-      <div id="timing-table" class="table-wrap bounded-table" role="region" aria-label="已完成需求耗时" tabindex="0">
+      <h2>已完成需求</h2>
+      <div id="timing-table" class="table-wrap bounded-table" role="region" aria-label="已完成需求效率" tabindex="0">
         <table><thead><tr>${headings.map(name=>`<th scope="col">${name}</th>`).join('')}</tr></thead>
         <tbody>${rows.join('') || `<tr><td colspan="${headings.length}">所选时段暂无符合条件的耗时样本。</td></tr>`}</tbody></table>
       </div>
-      <p class="quiet timing-note">截尾平均去掉最快及最慢各 10% 的有效需求样本（向下取整），不足 10 条时全量平均。每种语言平均耗时 = 需求总耗时 ÷ 去重后的目标语种数。总耗时从开始制作到首次完整输出，包含等待。时间为洛杉矶时间。</p>
     </section>${renderLegacyBenchmark(data.legacy_benchmark,legacyExpanded,stagesExpanded)}`;
     const table=el('timing-table');
     table.scrollTop=scrollTop;

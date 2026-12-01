@@ -354,10 +354,10 @@ surface.addEventListener('input',e=>{if(e.target.id==='requirement-search'){requ
 surface.addEventListener('change',e=>{if(e.target.id==='requirement-state'){requirementFilter=e.target.value;requirementPage=1;renderRequirements(true);}if(e.target.id==='archived'){archived=e.target.checked;loadList().catch(error=>toast(error.message));}if(e.target.id==='run-select'){run=e.target.value;selectedArtifact=null;loadDetail(true);}});
 surface.addEventListener('submit',async e=>{if(!['chat-form','intake-form'].includes(e.target.id))return;e.preventDefault();const button=e.target.querySelector('button[type="submit"]');button.disabled=true;try{if(e.target.id==='chat-form'){const text=$('#chat-input').value.trim(),target=e.target.dataset.target;if(!text)return;const payload={action:'message',thread_id:target,text};if(selectedArtifact)payload.artifact={id:selectedArtifact.id,run_id:selectedArtifact.run_id,sha256:selectedArtifact.sha256};await submitCommand(payload);drafts.delete(target);selectedArtifact=null;const input=$('#chat-input');if(input&&input.closest('form').dataset.target===target)input.value='';loadDetail();}else{await submitCommand({action:'intake',code:$('#code').value.trim().toUpperCase(),note:$('#note').value.trim()});$('#intake-dialog').close();$('#intake-form').reset();}}catch{}finally{button.disabled=false;}});
 async function refreshView(force=false){
+  if(view==='automations'){await Promise.all([loadConfig(),loadAutomations()]);return;}
   await loadConfig();
   if(view==='requirements')await loadRequirements();
   if(view==='sessions'){await loadList();await loadDetail(force);}
-  if(view==='automations')await loadAutomations();
   if(view==='knowledge')await loadKnowledge();
 }
 async function start(){if(window.ConsoleHost)await window.ConsoleHost.ready;await loadConfig();switchView(names[location.hash.slice(1)]?location.hash.slice(1):'sessions');}

@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fireplay as fixtures
-from video_localizer import bundles, fireplay
+from video_localizer import bundles, fireplay, fireplay_revision
 from video_localizer.common import WorkflowError, file_hash, read_json, write_json
 
 
@@ -79,6 +79,22 @@ class RepairReturnTests(unittest.TestCase):
             fireplay.prepare_return(fixtures.CODE, mixed, self.root)
         self.assertEqual(file_hash(self.path), self.digest)
 
+    def test_completed_repair_can_use_separate_reviewed_delivery_packages(self):
+        record = self.fx.record()
+        packages = self.new['packages']
+        locales = [package['locale'] for package in packages]
+        self.assertTrue(fireplay_revision.completed_repair_pending(
+            record, self.path.parent, self.root, [1], repair_locales=locales,
+            repair_packages=packages))
+        self.assertFalse(fireplay_revision.completed_repair_pending(
+            record, self.path.parent, self.root, [1], repair_locales=locales,
+            repair_packages=packages[:1]))
+        with self.assertRaisesRegex(WorkflowError, 'exact source and locale'):
+            fireplay_revision.completed_repair_pending(
+                record, self.path.parent, self.root, [1], repair_locales=locales,
+                repair_packages=self.spec['packages'])
+        self.assertEqual(file_hash(self.path), self.digest)
+
     def test_settled_locale_repair_preserves_slots_and_requires_replacement_readback(self):
         old_ids = [fixtures.MID, fixtures.RESOURCE]
         old = copy.deepcopy(self.old)
@@ -89,6 +105,18 @@ class RepairReturnTests(unittest.TestCase):
                     'state': 'verified', 'result': {'material_id': material_id}}
         old['import_batches'] = {'prior-batch': {'state': 'verified', 'operation_ids': ['import-1', 'import-2']}}
         write_json(self.path, old)
+        sibling_ids = [fixtures.THREAD, '01a15d9f-08bd-7f3c-9de2-0c1e77ad3fdd']
+        sibling = copy.deepcopy(old)
+        sibling['video_index'] = 2
+        sibling['operations']['bind']['result']['material_ids'] = sibling_ids
+        for slot, material_id in enumerate(sibling_ids, 1):
+            sibling['packages'][slot - 1]['video_index'] = 2
+            for phase in ('upload', 'import', 'verify'):
+                sibling['operations'][f'{phase}-{slot}']['result']['material_id'] = material_id
+        write_json(self.path.parent / 'return-2.json', sibling)
+        record = self.fx.record()
+        record['videos'].append({**record['videos'][0], 'index': 2})
+        self.fx.save(record)
         spec = {**self.new, 'partial': True, 'packages': self.new['packages'][:1]}
         spec['repair_revision'].update(previous_outbox_sha256=file_hash(self.path),
                                        replace_material_id=old_ids[0])
@@ -122,6 +150,10 @@ class RepairReturnTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'still contains'):
             fireplay.receipt(fixtures.CODE, 'bind', readback, self.root)
         readback['verification']['items'][0]['materials'].pop(0)
+        with self.assertRaisesRegex(WorkflowError, 'retained source bindings'):
+            fireplay.receipt(fixtures.CODE, 'bind', readback, self.root)
+        readback['verification']['items'][0]['materials'].extend(
+            {'id': material_id} for material_id in sibling_ids)
         self.assertTrue(fireplay.receipt(fixtures.CODE, 'bind', readback, self.root)['requirement_complete'])
 
     def test_reviewed_unbound_import_can_be_repaired_without_binding_rejected_video(self):

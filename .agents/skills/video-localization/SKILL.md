@@ -19,6 +19,8 @@ description: Localize an advertisement video into another language in this works
 
 项目根目录是包含 `AGENTS.md` 和 `bin/va.py` 的目录。先读根目录 `agent/contracts/workflow.md`，按实际任务运行 CLI；CLI 能力不依赖某个 AI 供应商。
 
+新制作与返工先按[原片保全与广告语境](../../../agent/contracts/workflow-source.md#1-收件)核对原片身份、完整时间轴和实际广告语境，按常规广告本地化处理。文字与配音修改均在派生产物上进行。
+
 后续画面文字采用[源视觉语言政策](../../../knowledge/rules/source-led-visual-localization-v1.md)：先保存原文字样式，按[源样式合同](../../../docs/source-typography.md)制作少量艺术字与真实字体短语，复用style-layer及既有surface/Remotion合成；按实际配音对齐并保护主体，不逐帧生图、不照搬案例坐标。按[有界改进循环](../../../agent/workflows/continuous-improvement.md)检查整幅、首末及实际运动，记录新旧版本对照与漏检原因。
 
 制作前逐语按[目标语排版](../../../docs/source-typography.md#目标语排版由-codex-决定)决定断行、字号、对齐与落位，不照搬源行数。可借助[排版与动效能力](../../../docs/remotion-typography.md)读取实际字体的候选，候选不自动决定设计；观察到扫光才设置可选参数。审核文字区域的完整循环及首末，静态降级按实例披露实际损失；不以无关Logo区域的比较证明文字动效通过。

@@ -98,7 +98,7 @@ async function checkScrollBoundaries(page, region) {
     await page.setViewportSize({width:1440,height:1000});
     await page.locator('[data-nav=efficiency]').click();
     await page.locator('#timing-table').waitFor({timeout:15000});
-    assert((await page.locator('#timing-table').textContent()).includes('平均耗时'));
+    assert((await page.locator('#timing-table').textContent()).includes('每语种平均'));
     const legacyPanel=page.locator('#legacy-benchmark');
     const legacyTitle=legacyPanel.locator(':scope > summary');
     const legacyStages=page.locator('#legacy-stage-details');
@@ -120,18 +120,26 @@ async function checkScrollBoundaries(page, region) {
     assert.equal(await page.getByText('预测与时间记录覆盖').count(),0);
     await page.route('**/api/ledger?*',async route=>{
       const response=await route.fetch();const data=await response.json();
-      const request={started_at:'2026-11-01T00:00:00Z',finished_at:'2026-11-01T00:50:00Z',
-        seconds:3000,task_count:20,language_count:10,seconds_per_language:300};
-      data.historical_timing={request_mean_seconds:6006,request_median_seconds:3000,
-        requests:Array.from({length:30},(_,index)=>({...request,id:`fixture-${index}`,code:'<img src=x onerror=alert(1)>',
-          seconds:index<24?3000:index<27?60:36000}))};
+      const request={language_groups:[{video_count:1,language_count:10}]};
+      data.historical_timing={execution_median_seconds:1200,
+        execution_average:{seconds:1200,count:26,total:30},
+        language_average:{seconds:386.3217,count:26,total:30},
+        requests:Array.from({length:31},(_,index)=>({...request,id:`fixture-${index}`,code:'<img src=x onerror=alert(1)>',
+          execution_seconds:index<24?1200:index<27?41:index<30?9999:null,
+          seconds_per_language:index<24?386.3217:index<27?41:index<30?3600:null}))};
       await route.fulfill({response,json:data});
     });
     await page.evaluate(()=>window.LedgerUI.refresh());
-    assert.equal(await page.locator('#ledger-metrics .ledger-card').nth(1).locator('strong').textContent(),'50 分钟');
-    assert.equal(await page.locator('#ledger-metrics .ledger-card').nth(1).locator('small').textContent(),'24 / 30 条需求样本参与平均');
-    assert.deepEqual((await page.locator('#timing-table tbody tr').first().locator('td').allTextContents()).slice(3),
-      ['50 分钟', '10', '5 分钟']);
+    const summaryCards=page.locator('#ledger-metrics .ledger-card');
+    assert.deepEqual((await summaryCards.locator('strong').allTextContents()).slice(1),['20 分','20 分','6.5 分']);
+    assert.equal(await summaryCards.nth(1).locator('small').textContent(),'26 / 30 条需求样本');
+    const timingRows=page.locator('#timing-table tbody tr');
+    assert.deepEqual(await page.locator('#timing-table th').allTextContents(),['需求','需求用时','原片 × 语种','每语种平均']);
+    assert.deepEqual((await timingRows.first().locator('td').allTextContents()).slice(1),['20 分','1 × 10','6.5 分']);
+    assert.deepEqual((await timingRows.nth(24).locator('td').allTextContents()).slice(1),['0.5 分','1 × 10','0.5 分']);
+    assert.deepEqual((await timingRows.nth(27).locator('td').allTextContents()).slice(1),['2 小时 46.5 分','1 × 10','1 小时']);
+    assert.equal(await timingRows.last().locator('td').last().textContent(),'未记录');
+    assert.equal(await page.getByText('脚本计时',{exact:true}).count(),0);
     assert.equal(await page.getByRole('button',{name:'按语种'}).count(),0);
     assert.equal(await page.locator('#timing-table img').count(),0,'request codes escaped');
     const timingTable=page.locator('#timing-table');
@@ -194,19 +202,21 @@ async function checkScrollBoundaries(page, region) {
     assert.equal(await codexSummary.locator('small').textContent(),'共 20,400 Tokens · 3 / 5 个会话有记录 · 3 个参与平均');
     const kieSummary=page.locator('#system-kie-summary');
     assert.equal(await kieSummary.locator('strong').textContent(),'7.5 Credits');
-    assert.equal(await kieSummary.locator('small').textContent(),'2 / 5 个会话费用已确认 · 2 个参与平均');
+    assert.equal(await kieSummary.locator('small').textContent(),'共 65 Credits（已知实扣） · 2 / 5 个会话费用已确认 · 2 个参与平均');
     await page.route('**/api/session-usage',route=>route.fulfill({json:{sessions:[
-      ...Array.from({length:8},(_,index)=>({title:`常规会话 ${index}`,codex_total:1000,kie:{known:10,unknown:0,ambiguous:0}})),
+      ...Array.from({length:16},(_,index)=>({title:`常规会话 ${index}`,codex_total:1000,kie:{known:10,unknown:0,ambiguous:0}})),
       {title:'低值会话',codex_total:0,kie:{known:0,unknown:0,ambiguous:0}},
+      {title:'次低值会话',codex_total:200,kie:{known:2,unknown:0,ambiguous:0}},
+      {title:'次高值会话',codex_total:50000,kie:{known:500,unknown:0,ambiguous:0}},
       {title:'高值会话',codex_total:100000,kie:{known:1000,unknown:0,ambiguous:0}},
       {title:'费用未确认',kie:{known:5000,unknown:1,ambiguous:0}}
     ]}}));
     await page.getByRole('button',{name:'立即刷新'}).click();
-    await page.getByRole('row',{name:/高值会话/}).waitFor();
-    assert.equal(await codexSummary.locator('strong').textContent(),'1,000 Tokens');
-    assert.equal(await codexSummary.locator('small').textContent(),'共 108,000 Tokens · 10 / 11 个会话有记录 · 8 个参与平均');
-    assert.equal(await kieSummary.locator('strong').textContent(),'10 Credits');
-    assert.equal(await kieSummary.locator('small').textContent(),'10 / 11 个会话费用已确认 · 8 个参与平均');
+    await page.getByRole('row',{name:/^高值会话/}).waitFor();
+    assert.equal(await codexSummary.locator('strong').textContent(),'953 Tokens');
+    assert.equal(await codexSummary.locator('small').textContent(),'共 166,200 Tokens · 20 / 21 个会话有记录 · 17 个参与平均');
+    assert.equal(await kieSummary.locator('strong').textContent(),'9.529 Credits');
+    assert.equal(await kieSummary.locator('small').textContent(),'共 6,662 Credits（已知实扣） · 20 / 21 个会话费用已确认 · 17 个参与平均');
     await page.setViewportSize({width:375,height:1000});
     assert(await page.locator('#system-usage').evaluate(table=>table.scrollWidth>table.clientWidth));
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));

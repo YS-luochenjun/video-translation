@@ -413,11 +413,12 @@ def collect(store, ledger):
 
 
 class Collector:
-    def __init__(self, root, store=None, interval=15):
+    def __init__(self, root, store=None, interval=15, capture_usage=None):
         self.root = Path(root).resolve()
         self.store = store or Store(root)
         self.ledger = Ledger(root)
         self.interval = interval
+        self.capture_usage = capture_usage
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.thread = None
@@ -431,6 +432,8 @@ class Collector:
                 self.ledger.reconcile(rows, tasks, health, events, signatures, source_records)
                 self.ledger.update_benchmark()
                 self.estimate(rows, tasks)
+                if self.capture_usage is not None:
+                    self.capture_usage(rows, tasks)
                 self.last_tick, self.error = now(), None
             return {'requirements': rows, 'tasks': tasks, 'health': health, 'events': len(events), 'preview': preview}
 

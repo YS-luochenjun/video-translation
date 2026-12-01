@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "timezone": "America/Los_Angeles",
+  "efficiency_start_date": "2026-11-27",
+  "efficiency_timezone": "Asia/Shanghai",
   "collector_seconds": 15,
   "cohort": {
     "label": "程序优化后台账",

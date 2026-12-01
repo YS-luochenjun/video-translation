@@ -26,10 +26,11 @@ from urllib.parse import quote
 
 from store import Store, clean, MEDIA
 from collector import Ledger
+from console_execution import first_closure_cutoff
 from console_knowledge import project_knowledge, knowledge_document
 from console_timeline import project_timeline
 from console_requirements import add_ledger_evidence, latest_platform_status, monitor_rows, project_requirements, publication, submission_evidence
-from video_localizer.ledger import delivery_complete, platform_completed, target_language_count
+from video_localizer.ledger import delivery_complete, platform_completed, seconds, target_language_count
 
 PAGE_SIZE = 8
 NODES = [('intake', '接单与范围'), ('analysis', '内容解析与源样式'), ('base', '底片与资产'),
@@ -75,7 +76,7 @@ class ConsoleData:
             self.cache[key] = (time.monotonic(), value)
             return value
 
-    def threads(self):
+    def threads(self, identifiers=None):
         def load():
             path = self.home/'state_5.sqlite'
             if not path.is_file():
@@ -84,11 +85,13 @@ class ConsoleData:
                 conn.row_factory = sqlite3.Row
                 columns = {column['name'] for column in conn.execute('PRAGMA table_info(threads)')}
                 usage = 'tokens_used' if 'tokens_used' in columns else 'NULL AS tokens_used'
+                selected = 'AND id IN (SELECT value FROM json_each(?))' if identifiers is not None else ''
+                params = (str(self.root), json.dumps(sorted(identifiers))) if identifiers is not None else (str(self.root),)
                 rows = conn.execute(f'SELECT id, name, title, cwd, archived, updated_at, created_at, rollout_path, source, {usage} '
-                                    'FROM threads WHERE cwd=? ORDER BY id', (str(self.root),)).fetchall()
+                                    f'FROM threads WHERE cwd=? {selected} ORDER BY id', params).fetchall()
             # Internal guardian/review workers do not appear as user-facing chats.
             return [dict(r) for r in rows if 'subagent' not in str(r['source']).lower()]
-        return self._cached('threads', 3, load)
+        return load() if identifiers is not None else self._cached('threads', 3, load)
 
     def thread(self, identifier):
         result = next((r for r in self.threads() if r['id'] == identifier), None)
@@ -122,113 +125,115 @@ class ConsoleData:
         return self._cached('requirement_board', 5, lambda: project_requirements(self))
 
     def session_usage(self):
-        return self._cached('session_usage', 10, self._session_usage)
+        path = self.root/'state/ledger/session-usage.sqlite3'
+        sessions, preparing = [], True
+        if path.is_file():
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+                ready = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_sessions'").fetchone()
+                if ready:
+                    sessions = [json.loads(row[0]) for row in db.execute(
+                        'SELECT usage FROM completed_sessions ORDER BY cutoff DESC, thread DESC')]
+                    preparing = False
+        return {'sessions': sessions, 'preparing': preparing,
+                'routing': clean(self.store.read('config/model-routing.json'))}
 
-    def _session_usage(self):
-        threads = {thread['id']: thread for thread in self.threads()}
+    def capture_session_usage(self, rows, tasks):
+        folder = self.root/'state/ledger'
+        folder.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(folder/'session-usage.sqlite3', timeout=5)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS completed_sessions (thread TEXT PRIMARY KEY, '
+                       'cutoff REAL NOT NULL, usage TEXT NOT NULL)')
+            frozen = {thread for thread, in db.execute('SELECT thread FROM completed_sessions')}
+        pending = self._new_session_usage(rows, tasks, frozen, folder/'session-usage.sqlite3')
+        if pending:
+            with closing(sqlite3.connect(folder/'session-usage.sqlite3', timeout=5)) as db, db:
+                db.executemany('INSERT OR IGNORE INTO completed_sessions VALUES (?,?,?)', pending)
+
+    def _new_session_usage(self, rows, tasks, frozen, database):
         cohort = self.store.read('config/ledger.json').get('cohort', {})
         exclusions = self.store.read('state/ledger/cohort-overrides.json').get('time_exclusions', {})
-        rows = {row['id']: dict(row) for row in self.ledger_rows()
+        rows = {row['id']: row for row in rows
                 if row.get('countable') is not False and Ledger.in_cohort(row, cohort, exclusions)}
-        add_ledger_evidence(self.store, rows.values())
         requirements = defaultdict(set)
         for row in rows.values():
             for binding in row.get('threads', []):
                 thread_id = binding.get('threadId') or binding.get('id')
-                if thread_id in threads:
+                if thread_id and thread_id not in frozen:
                     requirements[thread_id].add(row['id'])
-        runs = defaultdict(set)
-        if (self.root/'state/ledger/ledger.sqlite3').is_file():
-            for task in Ledger(self.root).task_rows():
-                key = (task['requirement_id'], task['video_id'], task.get('source_sha256'))
-                runs[key].update(task['runs'])
-        assigned, known_budgets = defaultdict(set), defaultdict(set)
-        for path in self.store.glob('state/fireplay', '*/request.json'):
-            request = self.store.read(path)
-            requirement_id = 'fireplay:'+str(request.get('requirement_id'))
-            budget_id = request.get('budget')
-            videos = request.get('videos') or []
-            for video in videos:
-                binding = video.get('chat') or (request.get('chat') if len(videos) == 1 else None) or {}
-                thread_id = binding.get('threadId')
-                if thread_id not in threads:
-                    continue
-                if requirement_id in rows:
-                    requirements[thread_id].add(requirement_id)
-                if not isinstance(budget_id, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', budget_id):
-                    continue
-                known_budgets[budget_id].add(thread_id)
-                video_key = (requirement_id, 'video:'+str(video.get('index')),
-                             (video.get('source') or {}).get('sha256'))
-                for run_id in set(video.get('members') or ()) | runs[video_key]:
-                    assigned[budget_id, run_id].add(thread_id)
-        completed = {identifier for identifier, row in rows.items() if delivery_complete(row)
-                     or (row.get('origin') == 'manual' and row.get('state') == 'expired'
-                         and row.get('scope_first_complete_at') and not row.get('block_reason'))}
-        eligible = {thread_id: fingerprint(sorted(
-            (identifier, rows[identifier].get('scope_id') or rows[identifier].get('content_version'))
-            for identifier in identifiers))
-            for thread_id, identifiers in requirements.items() if identifiers <= completed}
+        cutoffs = {identifier: self._completion_cutoff(rows[identifier])
+                   for identifier in set().union(*requirements.values())}
+        eligible = {thread_id: max(cutoffs[identifier] for identifier in identifiers)
+                    for thread_id, identifiers in requirements.items()
+                    if all(cutoffs[identifier] is not None for identifier in identifiers)}
         if not eligible:
-            return {'sessions': []}
-        summaries = {
-            thread_id: [{'code': rows[identifier]['code'],
-                         'language_count': target_language_count(rows[identifier].get('scope') or []) or None}
-                        for identifier in sorted(requirements[thread_id])]
-            for thread_id in eligible
-        }
-        return {'sessions': self._completed_usage(threads, eligible, assigned, known_budgets, summaries)}
+            return []
+        threads = {thread['id']: thread for thread in self.threads(eligible)}
+        eligible = {thread: eligible[thread] for thread in threads}
+        if not eligible:
+            return []
+        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+            has_legacy = db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshots' AND type='table'").fetchone()
+            legacy = {}
+            if has_legacy:
+                for thread in eligible:
+                    scope = fingerprint(sorted((identifier, rows[identifier].get('scope_id')
+                                                or rows[identifier].get('content_version'))
+                                               for identifier in requirements[thread]))
+                    saved = db.execute('SELECT usage FROM snapshots WHERE thread=? AND scope=?', (thread, scope)).fetchone()
+                    if saved:
+                        legacy[thread] = json.loads(saved[0])
 
-    def _completed_usage(self, threads, eligible, assigned, known_budgets, summaries):
-        folder = self.root/'state/ledger'
-        folder.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(folder/'session-usage.sqlite3', timeout=5)) as db, db:
-            db.execute('CREATE TABLE IF NOT EXISTS snapshots (thread TEXT, scope TEXT, usage TEXT NOT NULL, '
-                       'PRIMARY KEY (thread, scope))')
-            saved = {(thread_id, scope): value
-                     for thread_id, scope, value in db.execute('SELECT thread, scope, usage FROM snapshots')}
-            frozen = {key: json.loads(value) for key, value in saved.items()}
-            missing = {thread_id for thread_id, scope in eligible.items() if (thread_id, scope) not in frozen}
-            totals = self._completed_credits(missing, assigned, known_budgets) if missing else {}
-            for thread_id, scope in eligible.items():
-                key = (thread_id, scope)
-                usage = frozen.get(key)
-                if usage is None:
-                    tokens = threads[thread_id].get('tokens_used')
-                    usage = {'codex_total': tokens if type(tokens) is int and tokens >= 0 else None,
-                             'kie': totals.get(thread_id), 'recorded_at': now()}
-                elif 'codex_breakdown' in usage:
-                    continue
-                usage['codex_breakdown'] = self._codex_breakdown(threads[thread_id], usage)
-                if key in saved:
-                    db.execute('UPDATE snapshots SET usage=? WHERE thread=? AND scope=? AND usage=?',
-                               (json.dumps(usage), thread_id, scope, saved[key]))
-                else:
-                    db.execute('INSERT OR IGNORE INTO snapshots VALUES (?, ?, ?)', (*key, json.dumps(usage)))
-                frozen[key] = json.loads(db.execute(
-                    'SELECT usage FROM snapshots WHERE thread=? AND scope=?', key).fetchone()[0])
-        return [
-            {'title': clean(threads[thread_id].get('name') or threads[thread_id].get('title') or '未命名会话'),
-             'requirements': summaries.get(thread_id, []), **usage}
-            for thread_id, usage in sorted(
-                ((thread_id, frozen[thread_id, scope]) for thread_id, scope in eligible.items()),
-                key=lambda entry: (entry[1]['recorded_at'], entry[0]), reverse=True)
-        ]
+        new = {thread: cutoff for thread, cutoff in eligible.items() if thread not in legacy}
+        needed = set().union(*(requirements[thread] for thread in new))
+        credits = self._completed_credits(new, (rows[identifier] for identifier in needed), tasks)
+        snapshots = []
+        for thread_id, cutoff in eligible.items():
+            thread = threads[thread_id]
+            old = legacy.get(thread_id, {})
+            old_time = seconds(old.get('recorded_at'))
+            if old_time is not None and old_time <= cutoff and old.get('codex_total') is not None:
+                total, breakdown = old['codex_total'], old.get('codex_breakdown')
+                if 'codex_breakdown' not in old:
+                    _, breakdown = self._settled_tokens(thread, old_time, total)
+            else:
+                total, breakdown = self._settled_tokens(thread, cutoff)
+            summary = [{'code': rows[identifier]['code'],
+                        'language_count': target_language_count(rows[identifier].get('scope') or []) or None}
+                       for identifier in sorted(requirements[thread_id])]
+            snapshots.append((thread_id, cutoff, json.dumps({
+                'title': clean(thread.get('name') or thread.get('title') or '未命名会话'), 'requirements': summary,
+                'codex_total': total, 'codex_breakdown': breakdown, 'kie': old.get('kie') if old else credits.get(thread_id),
+                'recorded_at': datetime.fromtimestamp(cutoff, timezone.utc).isoformat(),
+            })))
+        return snapshots
 
-    def _codex_breakdown(self, thread, snapshot):
-        total = snapshot['codex_total']
-        rollout_path = Path(thread.get('rollout_path') or '')
-        if total is None or not rollout_path.is_absolute():
+    def _completion_cutoff(self, row):
+        output = seconds(row.get('scope_first_complete_at') or row.get('first_scope_output_at'))
+        if row.get('origin') != 'fireplay':
+            completed = delivery_complete(row) or (row.get('origin') == 'manual' and row.get('state') == 'expired'
+                                                   and not row.get('block_reason'))
+            return output if completed else None
+        if not delivery_complete(row):
             return None
-        cutoff = datetime.fromisoformat(snapshot['recorded_at'])
+        platform = row['platform']
+        candidates = (platform.get('first_verified_at'), platform.get('platform_read_at'),
+                      platform.get('checked_at'), platform.get('closed_at'))
+        cutoff = min((value for value in map(seconds, candidates)
+                      if value is not None and (output is None or output <= value)), default=None)
+        return first_closure_cutoff(self.store, row, output or 0, cutoff) if cutoff is not None else None
+
+    def _settled_tokens(self, thread, cutoff, expected_total=None):
+        rollout_path = Path(thread.get('rollout_path') or '')
+        if not rollout_path.is_absolute():
+            return None, None
         try:
             path = rollout_path.resolve(strict=True)
             if not any(path.is_relative_to(self.home.resolve()/area) for area in ('sessions', 'archived_sessions')):
-                return None
+                return None, None
             with path.open('rb') as stream:
                 size = os.fstat(stream.fileno()).st_size
                 if not size:
-                    return None
+                    return None, None
                 stream.seek(-1, os.SEEK_END)
                 lines = reverse_lines(stream, size)
                 if stream.read(1) != b'\n':
@@ -238,31 +243,66 @@ class ConsoleData:
                         continue
                     try:
                         record = json.loads(line)
-                        timestamp = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00'))
+                        timestamp = seconds(record['timestamp'])
                         payload = record['payload']
-                        if record['type'] != 'event_msg' or payload['type'] != 'token_count' or timestamp > cutoff:
+                        if record['type'] != 'event_msg' or payload['type'] != 'token_count' or timestamp is None or timestamp > cutoff:
                             continue
                         usage = payload['info']['total_token_usage']
                         inputs, outputs = usage['input_tokens'], usage['output_tokens']
                         cached = usage.get('cached_input_tokens')
+                        total = usage['total_tokens']
                         if (type(inputs) is int and type(outputs) is int and inputs >= 0 and outputs >= 0
-                                and inputs + outputs == usage['total_tokens'] == total):
+                                and inputs + outputs == total and (expected_total is None or total == expected_total)):
                             if type(cached) is not int or not 0 <= cached <= inputs:
                                 cached = None
-                            return {'input': inputs, 'output': outputs, 'cached_input': cached}
+                            return total, {'input': inputs, 'output': outputs, 'cached_input': cached}
                     except (ValueError, TypeError, KeyError, AttributeError):
                         continue
         except (OSError, RuntimeError):
             pass
-        return None
+        return None, None
 
-    def _completed_credits(self, eligible, assigned, known_budgets):
+    def _completed_credits(self, eligible, rows, tasks):
+        if not eligible:
+            return {}
+        assigned, known_budgets = defaultdict(set), defaultdict(set)
+        runs = defaultdict(set)
+        for task in tasks:
+            runs[task['requirement_id'], task['video_id'], task.get('source_sha256')].update(task['runs'])
+        for row in rows:
+            if row.get('origin') != 'fireplay' or not re.fullmatch(r'[A-Za-z0-9_-]+', row['code']):
+                continue
+            request = self.store.read(f"state/fireplay/{row['code']}/request.json")
+            if ('fireplay:'+str(request.get('requirement_id')) != row['id']
+                    or request.get('content_version') != row.get('content_version')):
+                continue
+            budget_id = request.get('budget')
+            if not isinstance(budget_id, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', budget_id):
+                continue
+            videos = request.get('videos') or []
+            for video in videos:
+                binding = video.get('chat') or (request.get('chat') if len(videos) == 1 else None) or {}
+                thread_id = binding.get('threadId')
+                if not thread_id:
+                    continue
+                known_budgets[budget_id].add(thread_id)
+                video_key = (row['id'], 'video:'+str(video['index']), (video.get('source') or {}).get('sha256'))
+                for run_id in set(video.get('members') or ()) | runs[video_key]:
+                    assigned[budget_id, run_id].add(thread_id)
         totals = {}
         for budget_id, thread_ids in known_budgets.items():
-            included = thread_ids & eligible
+            included = thread_ids & eligible.keys()
             if not included:
                 continue
-            budget = self.store.read(f'state/budgets/{budget_id}.json')
+            relative = f'state/budgets/{budget_id}.json'
+            try:
+                path = self.store.path(relative)
+                before = path.stat()
+                budget = self.store.read(relative)
+                after = path.stat()
+                unchanged_at = after.st_mtime if before.st_ino == after.st_ino and before.st_mtime_ns == after.st_mtime_ns else None
+            except (OSError, ValueError):
+                continue
             reservations = budget.get('reservations')
             if budget.get('id') != budget_id or not isinstance(reservations, dict):
                 continue
@@ -272,19 +312,34 @@ class ConsoleData:
                 if not isinstance(reservation, dict):
                     continue
                 matches = assigned.get((budget_id, reservation.get('run')), set())
-                if len(matches) != 1:
-                    for thread_id in (matches or thread_ids) & included:
+                candidates = (matches or thread_ids) & included
+                if not candidates:
+                    continue
+                created = seconds((reservation.get('dispatch') or {}).get('at') or reservation.get('created_at'))
+                observed = seconds(reservation.get('actual_credits_at'))
+                if created is None or observed is None:
+                    run, job = reservation.get('run'), reservation.get('job')
+                    if isinstance(run, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', run) and isinstance(job, str) and re.fullmatch(r'[a-f0-9]{64}', job):
+                        receipt = self.store.read(f'runs/{run}/jobs/{job}.json')
+                        if receipt.get('id') == job:
+                            if created is None:
+                                created = seconds(receipt.get('created_at'))
+                            if observed is None and receipt.get('credits_consumed') == reservation.get('actual_credits'):
+                                observed = seconds(receipt.get('last_checked_at'))
+                for thread_id in candidates:
+                    cutoff = eligible[thread_id]
+                    if created is not None and created > cutoff:
+                        continue
+                    if len(matches) != 1:
                         totals[thread_id]['ambiguous'] += 1
-                    continue
-                thread_id = next(iter(matches))
-                if thread_id not in included:
-                    continue
-                total = totals[thread_id]
-                actual = reservation.get('actual_credits')
-                if type(actual) in (int, float) and 0 <= actual < float('inf'):
-                    total['known'] += actual
-                else:
-                    total['unknown'] += 1
+                        continue
+                    total = totals[thread_id]
+                    actual = reservation.get('actual_credits')
+                    proof = min((time for time in (observed, unchanged_at) if time is not None), default=None)
+                    if type(actual) in (int, float) and 0 <= actual < float('inf') and proof is not None and proof <= cutoff:
+                        total['known'] += actual
+                    else:
+                        total['unknown'] += 1
         return totals
 
     def last_user_message_at(self, thread):

@@ -6,8 +6,12 @@
 
 .timing-panel { padding: 14px; }
 .timing-panel h2 { margin-bottom: 8px; }
-.timing-panel table { min-width: 660px; }
+.timing-panel table { min-width: 540px; }
 .timing-note { margin-top: 8px; }
+[data-page=efficiency] .ledger-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media(max-width:900px) {
+  [data-page=efficiency] .ledger-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .legacy-benchmark { margin-top: 16px; min-width: 0; }
 .legacy-benchmark-title { font-size: var(--text-lg); font-weight: 650; }
 .legacy-benchmark table { min-width: 480px; }
@@ -105,6 +109,9 @@
 .ledger-times { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ledger-times span { margin-left: 6px; }
 .ledger-capacity { margin-bottom: 16px; padding: 10px 14px; }
+.ledger-daily-production { margin-bottom: 16px; padding: 10px 14px; }
+.ledger-daily-counts { display: flex; flex-wrap: wrap; gap: 8px 18px; list-style: none; padding: 0; margin: 10px 0; max-height: 10rem; overflow-y: auto; overscroll-behavior: contain; }
+.ledger-daily-counts li { display: flex; gap: 8px; }
 .ledger-capacity summary { display: list-item; cursor: pointer; }
 .ledger-capacity-line { display: inline-flex; flex-wrap: wrap; gap: 4px 16px; }
 .ledger-capacity p, .ledger-capacity ul { margin-top: 8px; }
