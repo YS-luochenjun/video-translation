@@ -92,7 +92,7 @@
     "source_quote": "目前总是断，总是询问我问题，确实不够好。需要让他们能一直干直到完成与上传后，会比较好。",
     "instruction": "已合法接入的翻译需求由原负责聊天按 agent/workflows/fireplay-execution.md 持续推进，覆盖全部原片及各自目标语种的制作、实际审核、Fireplay回传核验及有效结案。不再询问是否继续普通制作或执行已授权的操作。复用已有taskId、成片及回执，按 agent/workflows/fireplay-publication.md 默认整批回传。CLI退出码2、阶段完成及临时故障均按实际缺口恢复，期间推进独立工作。轮次结束前实际运行fireplay-status，执行首个可行的制作或回传动作，向中控台登记未解决的阻塞、回执及备选。执行工具审批的实际要求。交付以Fireplay实际核验为准，平台受理后的YouTube进度交Fireplay处理。"
   },
-  "submission_instruction": "入到素材库，共享到需求组。网页不启用YouTube自动上传，MCP只发送素材入库参数。YouTube上传由Fireplay平台协调。视频素材名按“语言 品类 PID DID 需求编号”用空格分隔，年月日-编号直接使用需求编号，多原片在需求编号后加-N。tag全部英文，加入语言tag、产品tag、需求编号tag、运营PID tag和每位设计师DID tag，多个身份编号分别打tag。PID由需求提出人requesterIds查询，DID由执行人中排除罗晨钧、邹彬后的实际设计师查询，保存真实映射来源。对应内容缺失时省略该字段和tag，继续上传。二创属性保留，二创tag使用derivative。回传spec附material_metadata及真实映射证据，最后再绑定到当前需求。完整规则见agent/workflows/fireplay-intake.md的上传命名与标签。",
+  "submission_instruction": "入到素材库，共享到需求组。网页不启用YouTube自动上传，MCP只发送素材入库参数。YouTube上传由Fireplay平台协调。视频素材名按“语言 品类 PID DID 需求编号”用空格分隔，年月日-编号直接使用需求编号，多原片在需求编号后加-N。tag全部英文，加入语言tag、产品tag、需求编号tag、运营PID tag和每位设计师DID tag，多个身份编号分别打tag。先看fireplay-status的return_context，复用本需求已核验的PID和DID回执。仅查询缺项，用studio_get_team_info的实际需求组成员响应按requesterIds取得提出人PID，用designer_did_query的实际响应取得每位实际设计师DID，排除罗晨钧、邹彬。将新响应写入material_metadata.requester_pid_receipt及designer_did_receipts。查询确实无映射或失败时登记缺项并继续上传。二创属性保留，二创tag使用derivative。读回核验标签，最后再绑定到当前需求。完整规则见agent/workflows/fireplay-intake.md的上传命名与标签。",
   "publication": {
     "share_to_requirement_group": true,
     "language_tag": "canonical_locale",
@@ -102,7 +102,7 @@
     ],
     "name_separator": "-",
     "upload_metadata": {
-      "version": 2,
+      "version": 3,
       "name_fields": ["language", "category", "pid", "did", "requirement_code"],
       "separator": " ",
       "required_tags": ["language", "requirement_code"],

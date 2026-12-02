@@ -44,14 +44,14 @@ def upload_metadata(record, spec, defaults, publication, attribution, source_nam
         return {'display_name': f'{source_name}-{locale}',
                 'tags': list(dict.fromkeys([locale, product] +
                          (['二创'] if attribution.get('creation_type') == 'derivative' else [])))}
-    require(policy.get('version') in (1, 2) and policy.get('authority') == 'user' and
+    require(policy.get('version') in (1, 2, 3) and policy.get('authority') == 'user' and
             policy.get('authorization_ref'), 'Unsupported video upload metadata policy')
     metadata = spec.get('material_metadata') or {}
     category = _optional_name_part(metadata.get('category'), r'[^\r\n\t]{1,80}')
     pid = _optional_name_part(metadata.get('pid'), r'[A-Za-z0-9]+')
     dids = attribution.get('designer_dids') or ''
     designer_ids = attribution.get('designer_ids') or []
-    if designer_ids:
+    if designer_ids and policy['version'] < 3:
         mapping = metadata.get('designer_did_map') or {}
         if (isinstance(mapping, dict) and set(mapping) == set(designer_ids)
                 and all(isinstance(value, str) and re.fullmatch(r'D[0-9][A-Za-z0-9]*', value)
@@ -63,7 +63,12 @@ def upload_metadata(record, spec, defaults, publication, attribution, source_nam
     tags = [locale, product, record.get('code')]
     if attribution.get('creation_type') == 'derivative':
         tags.append(defaults['designer_selection']['tag'])
-    if policy['version'] >= 2:
+    identity_evidence = {}
+    if policy['version'] == 3:
+        pid, dids, identity_tags, identity_evidence = _verified_identity_tags(
+            record.get('snapshot', {}).get('row', {}), metadata, designer_ids, dids, pid)
+        tags.extend(identity_tags)
+    elif policy['version'] == 2:
         requesters = record.get('snapshot', {}).get('row', {}).get('requesterIds') or []
         pid_map = metadata.get('requester_pid_map') or {}
         if isinstance(pid_map, dict) and pid_map:
@@ -95,6 +100,7 @@ def upload_metadata(record, spec, defaults, publication, attribution, source_nam
         name_parts.append('私')
     return {'display_name': policy['separator'].join(name_parts),
             'tags': list(dict.fromkeys(tags)), 'metadata_policy_version': policy['version'],
+            **({'identity_tag_evidence': identity_evidence} if identity_evidence else {}),
             **({'metadata_evidence_ref': metadata['evidence_ref']}
                if isinstance(metadata.get('evidence_ref'), str) and metadata['evidence_ref'].strip()
                else {})}
@@ -106,6 +112,56 @@ def _optional_name_part(value, pattern):
         return ''
     value = value.strip()
     return value if re.fullmatch(pattern, value) else ''
+
+
+def _verified_identity_tags(row, metadata, designer_ids, dids, pid):
+    requesters = row.get('requesterIds') or []
+    pid_tags, did_tags, evidence = [], [], {}
+    if requesters:
+        team = metadata.get('requester_pid_receipt')
+        require(isinstance(team, dict) and
+                ((team.get('team') == row.get('deptName') and isinstance(team.get('members'), list))
+                 or (_identity_lookup_failed(team) and team.get('team') in (None, row.get('deptName')))),
+                'Supply the actual studio_get_team_info requester_pid_receipt for the requirement group before return')
+        missing = set(requesters)
+        if not _identity_lookup_failed(team):
+            for member in team['members']:
+                if (not isinstance(member, dict) or member.get('user_id') not in requesters
+                        or not isinstance(member.get('pid'), list)):
+                    continue
+                values = [_optional_name_part(value, r'[A-Za-z0-9]+') for value in member['pid']]
+                pid_tags.extend(value for value in values if value)
+                if any(values):
+                    missing.discard(member['user_id'])
+        pid = '+'.join(dict.fromkeys(pid_tags)) if not missing else ''
+        evidence['pid'] = {'receipt_sha256': object_hash(team), 'unresolved_user_ids': sorted(missing)}
+    elif pid:
+        pid_tags.append(pid)
+    if designer_ids:
+        receipts = metadata.get('designer_did_receipts') or {}
+        require(isinstance(receipts, dict), 'designer_did_receipts must be keyed by designer user ID')
+        evidence['did'] = {'receipt_sha256_by_user': {}, 'unresolved_user_ids': []}
+        for identifier in designer_ids:
+            receipt = receipts.get(identifier)
+            require(isinstance(receipt, dict) and (isinstance(receipt.get('items'), list)
+                    or _identity_lookup_failed(receipt)),
+                    'Supply the actual designer_did_query receipt for each selected designer before return')
+            evidence['did']['receipt_sha256_by_user'][identifier] = object_hash(receipt)
+            values = [] if _identity_lookup_failed(receipt) else [
+                _optional_name_part(item.get('did'), r'D[0-9][A-Za-z0-9]*')
+                for item in receipt['items'] if isinstance(item, dict) and item.get('designerId') == identifier]
+            did_tags.extend(value for value in values if value)
+            if not any(values):
+                evidence['did']['unresolved_user_ids'].append(identifier)
+        dids = '+'.join(dict.fromkeys(did_tags)) if not evidence['did']['unresolved_user_ids'] else ''
+    elif dids:
+        did_tags.extend(dids.split('+'))
+    return pid, dids, pid_tags + did_tags, evidence
+
+
+def _identity_lookup_failed(receipt):
+    return bool((receipt.get('isError') is True or receipt.get('success') is False) and
+                (receipt.get('error') or receipt.get('code') or receipt.get('message')))
 
 
 def resolve_assignees(record, receipt, defaults):
@@ -147,8 +203,9 @@ def attribution_instruction():
             '用requirement_field_options_query(include_members=true,member_ids=真实assigneeIds)查询并完整翻页；'
             '空目录或部分目录不表示没有设计师，继续按真实组/当前执行人查询或查看Fireplay原生页面，不要求用户提供DID/用户ID。'
             '回传spec可附designer_receipt实际成员响应，项目按feishuUserId/username核对后采用用户已授权的真实ID归属路径；'
-            '查询需求提出人requesterIds对应的真实运营PID，以及排除上述开发人员后的每位设计师真实DID；'
-            '回传material_metadata可附pid、requester_pid_map与designer_did_map及证据，PID和每个DID分别打tag。'
+            '首次准备回传先检查fireplay-status的return_context，复用本需求已核验的PID/DID回执；'
+            '仅对缺项调用studio_get_team_info及designer_did_query，不按语种、原片或补交重复查询。'
+            '将实际响应存入material_metadata.requester_pid_receipt及按设计师用户ID索引的designer_did_receipts，按真实用户ID提取并逐个打tag。'
             '标题DID、品类、PID、DID或英文产品tag无法核验时省略对应字段，继续回传；已核验的实际设计师归属仍写入。'
             '若已有真实DID映射也可使用命名归属。同一原片同批已入库且归属相同的素材，默认fireplay-dispatch合并归属写入并逐项读回。'
             '归属写入遵守实际接口的预览/执行及权限合同，读回designerIds和二创状态，不能把预览算成功。')

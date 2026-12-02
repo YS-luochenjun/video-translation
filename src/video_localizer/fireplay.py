@@ -1053,7 +1053,8 @@ def _submission_scope(record):
     row = record['snapshot']['row']
     return {'requirement_id': record['requirement_id'], 'content_version': record['content_version'],
             'dept_id': row.get('deptId'), 'dept_name': row.get('deptName'),
-            'assignees': sorted(row.get('assigneeIds') or [])}
+            'assignees': sorted(row.get('assigneeIds') or []),
+            'requesters': sorted(row.get('requesterIds') or [])}
 
 
 def _submission_context(record, root, defaults):
@@ -1115,6 +1116,14 @@ def prepare_return(code, spec, root=ROOT):
                             'submission_instruction': frozen['instruction']}
         from . import fireplay_materials as material_policy
         cached = _submission_context(record, root, defaults)
+        cached_identity = cached.get('identity_receipts', {})
+        metadata_inputs = spec.get('material_metadata') or {}
+        designer_receipts = metadata_inputs.get('designer_did_receipts', {})
+        metadata_inputs = {**cached_identity, **metadata_inputs}
+        if isinstance(designer_receipts, dict):
+            metadata_inputs['designer_did_receipts'] = {
+                **cached_identity.get('designer_did_receipts', {}), **designer_receipts}
+        spec = {**spec, 'material_metadata': metadata_inputs}
         if 'sharing_receipt' not in spec:
             require('sharing_receipt' in cached,
                     'Read material_sharing_departments for this requirement; no matching cached receipt')
@@ -1130,10 +1139,6 @@ def prepare_return(code, spec, root=ROOT):
             context_fields['designer_receipt'] = spec['designer_receipt']
         elif spec.get('attribution'):
             context_fields.pop('designer_receipt', None)
-        context = {'scope': _submission_scope(record), 'fields': context_fields}
-        context_path = path.parent / 'submission-context.json'
-        if not context_path.exists() or read_json(context_path) != context:
-            write_json(context_path, context)
         if prior and not metadata_upgrade and not spec.get('repair_revision'):
             original_publication = prior['publication']
             if {k: v for k, v in publication.items() if k != 'sharing_receipt_sha256'} == {
@@ -1146,6 +1151,7 @@ def prepare_return(code, spec, root=ROOT):
         expected = {(index, lang) for lang in selected_video['targets']}
         seen = set()
         hashes = {}
+        identity_evidence = {}
         for item in spec['packages']:
             require('historical_reuse' not in item, 'Historical provenance is read from the verified package')
             key = (item['video_index'], item['locale'])
@@ -1190,23 +1196,39 @@ def prepare_return(code, spec, root=ROOT):
             old_package = next((entry for entry in (prior or {}).get('packages', [])
                                 if (entry['video_index'], entry['locale'], entry['file'], entry['sha256'])
                                 == (*key, relative_movie, meta['video_sha256'])), None)
-            metadata = material_policy.upload_metadata(record, spec, defaults, publication, attribution,
-                                                      source_name, item['locale'])
-            display_name = metadata['display_name']
+            if old_package and prior.get('operations') and not spec.get('repair_revision'):
+                metadata = {field: old_package[field] for field in
+                            ('name', 'display_name', 'tags', 'metadata_policy_version', 'metadata_evidence_ref',
+                             'identity_tag_evidence') if field in old_package}
+            else:
+                metadata = material_policy.upload_metadata(record, spec, defaults, publication, attribution,
+                                                          source_name, item['locale'])
+                identity_evidence = metadata.get('identity_tag_evidence', {})
+                metadata['name'] = metadata['display_name'] + suffix
             packages.append({**item, 'sha256': meta['video_sha256'], 'manifest_sha256': file_hash(folder / 'manifest.json'),
-                             'file': relative_movie, 'name': display_name + suffix, 'display_name': display_name,
-                             **metadata,
+                             'file': relative_movie, **metadata,
                              **({'historical_reuse': reused} if reused else {}),
                              **({'publication_acceptance': acceptance} if acceptance else {}),
                              **({'upload_route': upload_route} if upload_route != 'bytes' else {})})
-            if old_package and prior.get('operations') and not spec.get('repair_revision'):
-                for field in ('name', 'display_name', 'tags', 'metadata_policy_version', 'metadata_evidence_ref'):
-                    if field in old_package:
-                        packages[-1][field] = old_package[field]
-                    else:
-                        packages[-1].pop(field, None)
         require(seen and (seen == expected or spec.get('partial') is True),
                 'All requested languages for this video must have reviewed deliveries before return; use partial=true for a reviewed subset')
+        verified_identity = dict(cached_identity)
+        if identity_evidence.get('pid', {}).get('unresolved_user_ids') == []:
+            verified_identity['requester_pid_receipt'] = metadata_inputs['requester_pid_receipt']
+        did_evidence = identity_evidence.get('did', {})
+        resolved_designers = set(did_evidence.get('receipt_sha256_by_user', {})) - set(
+            did_evidence.get('unresolved_user_ids', []))
+        if resolved_designers:
+            verified_identity['designer_did_receipts'] = {
+                **cached_identity.get('designer_did_receipts', {}),
+                **{identifier: metadata_inputs['designer_did_receipts'][identifier]
+                   for identifier in resolved_designers}}
+        if verified_identity:
+            context_fields['identity_receipts'] = verified_identity
+        context = {'scope': _submission_scope(record), 'fields': context_fields}
+        context_path = path.parent / 'submission-context.json'
+        if not context_path.exists() or read_json(context_path) != context:
+            write_json(context_path, context)
         pending = [lang for lang in selected_video['targets'] if (index, lang) not in seen]
         value = {'schema_version': 1, 'code': code, 'requirement_id': record['requirement_id'],
                  'content_version': record['content_version'], 'video_index': index, 'packages': packages, 'authority': authority,
@@ -2203,8 +2225,11 @@ def status(code, root=ROOT):
     result['submission_consent_instruction'] = submission_consent_instruction(root)
     defaults = read_json(Path(root) / 'config/fireplay-intake.json')
     cached = _submission_context(record, root, defaults)
+    cached_identity = cached.get('identity_receipts', {})
     result['return_context'] = {'reuse_sharing_receipt': 'sharing_receipt' in cached,
-                                'reuse_designer_receipt': 'designer_receipt' in cached}
+                                'reuse_designer_receipt': 'designer_receipt' in cached,
+                                'reuse_requester_pid_receipt': 'requester_pid_receipt' in cached_identity,
+                                'reusable_designer_did_user_ids': sorted(cached_identity.get('designer_did_receipts', {}))}
     result['kie_consent'] = kie_consent(code, root=root)
     result['priority_policy'] = read_json(Path(root) / 'config/fireplay-intake.json').get('priority_policy', {})
     result['automatic_quality_approval'] = False

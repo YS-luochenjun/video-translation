@@ -10,6 +10,7 @@ from video_localizer.fireplay_materials import upload_metadata, verify_tags
 class VideoUploadMetadataTests(unittest.TestCase):
     def setUp(self):
         self.defaults = read_json(fixtures.PROJECT / 'config/fireplay-intake.json')
+        self.defaults['publication']['upload_metadata']['version'] = 2
         self.record = {'code': fixtures.CODE}
         self.spec = {'material_metadata': {'category': 'GAME', 'pid': '07',
                                           'evidence_ref': 'synthetic verified mapping'}}
@@ -107,6 +108,42 @@ class VideoUploadMetadataTests(unittest.TestCase):
             with self.subTest(actual=actual), self.assertRaises(WorkflowError):
                 verify_tags(expected, actual, 'es', english_only=True)
 
+    def test_current_policy_requires_lookups_and_joins_only_exact_people(self):
+        self.publication['policy']['upload_metadata']['version'] = 3
+        self.record['snapshot'] = {'row': {'deptName': 'Test', 'requesterIds': ['operator-one']}}
+        self.attribution = {'designer_ids': ['designer-one', 'designer-two'], 'creation_type': 'derivative'}
+        with self.assertRaisesRegex(WorkflowError, 'requester_pid_receipt'):
+            self.metadata()
+        self.spec['material_metadata']['requester_pid_receipt'] = {
+            'team': 'Test', 'members': [{'user_id': 'operator-one', 'pid': ['007', 'P12']},
+                                        {'user_id': 'other', 'pid': ['P99']}]}
+        with self.assertRaisesRegex(WorkflowError, 'designer_did_query'):
+            self.metadata()
+        self.spec['material_metadata']['designer_did_receipts'] = {
+            'designer-one': {'items': [{'designerId': 'other', 'did': 'D900'},
+                                       {'designerId': 'designer-one', 'did': 'D288'}]},
+            'designer-two': {'items': [{'designerId': 'designer-two', 'did': 'D299'}]}}
+        result = self.metadata()
+        self.assertEqual(result['display_name'], f'es GAME 007+P12 D288+D299 {fixtures.CODE}')
+        self.assertEqual(result['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative',
+                                          '007', 'P12', 'D288', 'D299'])
+        self.assertEqual(result['identity_tag_evidence']['pid']['unresolved_user_ids'], [])
+
+    def test_current_policy_accepts_actual_lookup_failure_and_preserves_partial_tags(self):
+        self.publication['policy']['upload_metadata']['version'] = 3
+        self.record['snapshot'] = {'row': {'deptName': 'Test', 'requesterIds': ['operator-one']}}
+        self.attribution = {'designer_ids': ['designer-one', 'designer-two'], 'creation_type': 'derivative'}
+        self.spec['material_metadata'].update(
+            requester_pid_receipt={'isError': True, 'error': 'team_query_failed'},
+            designer_did_receipts={
+                'designer-one': {'items': [{'designerId': 'designer-one', 'did': 'D288'}]},
+                'designer-two': {'items': []}})
+        result = self.metadata()
+        self.assertEqual(result['display_name'], f'es GAME {fixtures.CODE}')
+        self.assertEqual(result['tags'], ['es', 'Candy Crush', fixtures.CODE, 'derivative', 'D288'])
+        self.assertEqual(result['identity_tag_evidence']['pid']['unresolved_user_ids'], ['operator-one'])
+        self.assertEqual(result['identity_tag_evidence']['did']['unresolved_user_ids'], ['designer-two'])
+
 
 class VideoUploadMetadataIntegrationTests(unittest.TestCase):
     setUp = fixtures.FireplayTests.setUp
@@ -138,6 +175,44 @@ class VideoUploadMetadataIntegrationTests(unittest.TestCase):
         self.assertEqual(result['packages'][0]['name'], f'es {fixtures.CODE}')
         self.assertEqual(result['packages'][0]['tags'], ['es', fixtures.CODE])
         self.assertEqual(fireplay.dispatch(fixtures.CODE, root=self.root)['operation']['id'], 'upload-1')
+
+    def test_current_return_cannot_skip_lookup_and_frozen_batch_reuses_verified_tags(self):
+        self.snap['summary']['items'][0]['requesterIds'] = ['operator-one']
+        spec = self.returned_setup()
+        self.enable_current_policy()
+        with self.assertRaisesRegex(WorkflowError, 'requester_pid_receipt'):
+            fireplay.prepare_return(fixtures.CODE, spec, self.root)
+        spec['material_metadata'] = {'requester_pid_receipt': {
+            'team': 'Test', 'members': [{'user_id': 'operator-one', 'pid': ['007', 'P12']}]}}
+        result = fireplay.prepare_return(fixtures.CODE, spec, self.root)
+        self.assertEqual(result['packages'][0]['tags'], ['es', 'crush', fixtures.CODE, '007', 'P12'])
+        fireplay.dispatch(fixtures.CODE, True, self.root)
+        frozen = read_json(self.root / 'state/fireplay' / fixtures.CODE / 'return-1.json')
+        del spec['material_metadata']
+        self.assertEqual(fireplay.prepare_return(fixtures.CODE, spec, self.root), frozen)
+
+    def test_new_return_reuses_verified_identity_receipts_for_current_requirement(self):
+        self.snap['summary']['items'][0]['requesterIds'] = ['operator-one']
+        spec = self.returned_setup()
+        self.enable_current_policy()
+        spec['upload_route'] = 'bytes'
+        spec.pop('attribution')
+        spec['designer_receipt'] = {'member_directory': {
+            'members': [{'feishuUserId': 'test', 'username': 'Synthetic Designer'}],
+            'query_meta': {'observed_at': fireplay.utc_now()}}}
+        spec['material_metadata'] = {
+            'requester_pid_receipt': {'team': 'Test', 'members': [{'user_id': 'operator-one', 'pid': ['007']}]},
+            'designer_did_receipts': {'test': {'items': [{'designerId': 'test', 'did': 'D288'}]}},
+        }
+        result = fireplay.prepare_return(fixtures.CODE, spec, self.root)
+        self.assertEqual(result['packages'][0]['tags'][-2:], ['007', 'D288'])
+        context = fireplay.status(fixtures.CODE, self.root)['return_context']
+        self.assertTrue(context['reuse_requester_pid_receipt'])
+        self.assertEqual(context['reusable_designer_did_user_ids'], ['test'])
+        del spec['material_metadata']
+        (self.root / 'state/fireplay' / fixtures.CODE / 'return-1.json').unlink()
+        replay = fireplay.prepare_return(fixtures.CODE, spec, self.root)
+        self.assertEqual(replay['packages'], result['packages'])
 
     def test_new_batch_dispatches_current_title_and_requirement_tag(self):
         spec = self.returned_setup()
