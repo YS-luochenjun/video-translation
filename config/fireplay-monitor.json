@@ -118,7 +118,6 @@
     "max_stalled_redispatches": 2,
     "require_fresh_owner_observation": true,
     "unknown_send_requires_reconciliation": true,
-    "ready_locales_first": true,
     "close_only_after_verified_coverage": true,
     "owner_handoff": {
       "enabled": true,
@@ -211,7 +210,7 @@
       "idle_or_error_owner": "inspect_then_resume_original_thread_unless_confirmed_tool_failure",
       "unknown_operations": "reconcile_before_retry",
       "host_forced_approval": "human_only_no_bypass",
-      "budget_increase": "when_needed_up_to_one_original_limit_per_requirement_20261119",
+      "paid_retry_budget_and_extra_revision": "apply_request_scoped_coordinator_decision_from_fireplay_intake",
       "severe_quality_waiver": false
     },
     "authority": {

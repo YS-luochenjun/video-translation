@@ -48,7 +48,10 @@
   "tts": "google/gemini-3-8-flash-tts",
   "tts_recovery": {
     "transient_provider_codes": ["500", "502", "503", "504", "524"],
-    "explicit_submission_rejections": ["KIE code 422: invalid decr count"],
+    "explicit_submission_rejections": [
+      "KIE code 422: invalid decr count",
+      "KIE code 429: Your call frequency is too high. Please try again later."
+    ],
     "selection": "Use Gemini Flash first, then the next compatible backup after a settled zero-credit transient failure or a recorded explicit submission rejection without a task ID. Keep unknown billing reserved and verify the rejected request against its ledger dispatch before switching models. Reconcile ambiguous or active overlapping tasks. Both backups use the same KIE gateway and ElevenLabs provider.",
     "authority": "user",
     "authorization_ref": "user-consolidate-kie-tts-routes-20261125",

@@ -15,8 +15,8 @@
 
 ## 平台路由与结案
 
-用户最新明确固定话术即可：当前platform_managed模式由Fireplay负责YouTube账号路由，不强制逐视频选账号、截图、等待Worker或核对任务组显示。显式账号路径仅在用户另行要求时使用，不是默认门禁。旧import为unknown但已入库时恢复原确切material_id和保存响应，交receipt继续核验；不要求补旧任务组字段，不因后台显示或缺YouTube链接重传。历史异常原样保留，不冒称已修正，不修改整个账号所属组、不删除正确库记录掩盖问题。
+Fireplay 平台负责 YouTube 上传。网页使用普通素材上传，MCP 只提交素材入库参数。旧 import 为 unknown 但已入库时，恢复原确切 material_id 和保存的响应，交 receipt 继续核验。保留原操作和历史回执。
 
 精确素材ID、源/成片SHA256、字节数和绑定回执共同确认身份；相同名称或相似缩略图不足以判定重复。跨聊天同需求的不同原片不得按名称批量删除、替换或重绑；SHE多聊天实测来源见[七组复盘](../../knowledge/curation/seven-source-review-20261027.json)。
 
-Fireplay受理、入库/共享/名称/标签/绑定核验后即按[提交知识](../../knowledge/rules/fireplay-completion-recovery-v5.md)收尾。后续YouTube进度、排队、限额和向量化交平台，不轮询、不等链接、不催办。按config/fireplay-youtube-routing.json.quota_handling，上传时已选择YouTube模式且素材真实受理后，即使账号/组额度不足、暂未创建YouTube任务，也正常完成核验及结案；不等待额度、不因此重传/重入库、另建任务或反复提醒，后续额度恢复由Fireplay处理。报告已提交/已请求自动上传，不冒称YouTube已完成。经验按知识技能归纳；必要证据、未知费用和质量异议保留；逐run执行maintain --close，阻断项如实记录。没有生产run的读取/测试不伪造交付或维护成功。
+Fireplay 受理后，核验全部素材的入库、共享、名称、标签、归属和需求绑定，再按[提交知识](../../knowledge/rules/fireplay-completion-recovery-v5.md)收尾。报告实际 Fireplay 交付结果。经验按知识技能归纳，保留必要证据、未知费用和质量异议，逐 run 执行 `maintain --close`。

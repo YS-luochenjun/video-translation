@@ -37,10 +37,12 @@ def policy(root=ROOT):
 
 
 def revision_status(run, output_sha256=None):
+    from .fireplay_recovery import revision_rounds
+
     root = run.parent.parent
     settings_path = root / 'config/workspace.json'
     settings = read_json(settings_path) if settings_path.exists() else read_json(ROOT / 'config/workspace.json')
-    maximum = 1 + settings['max_revision_rounds']
+    maximum = 1 + revision_rounds(run, settings['max_revision_rounds'])
     versions = set()
     for path in (run / 'plans').glob('*/plan.json'):
         plan = read_json(path)

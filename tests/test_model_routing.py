@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from video_localizer import model_tasks
+from video_localizer import budgets, model_tasks, workflow
 from video_localizer.common import WorkflowError, file_hash, object_hash, read_json, write_json
-from video_localizer.kie import KieClient
+from video_localizer.kie import ApiError, KieClient
 from video_localizer.production import tts_packet
-from video_localizer.tts_recovery import prepare_tts_fallback
+from video_localizer.tts_recovery import advance_tts_fallback, prepare_tts_fallback
 
 
 class ModelRoutingTests(unittest.TestCase):
@@ -64,6 +64,27 @@ class ModelRoutingTests(unittest.TestCase):
             turn = payload['input']['dialogue_turns'][0]
             self.assertEqual(turn['text'], text)
             self.assertIn('dialogue in th', turn['style'])
+            self.assertEqual(result['backup_voice_coverage'], [
+                {'model': model_tasks.ELEVENLABS_V3, 'missing_speech_ids': ['speech']}])
+            self.assertIn('--fallback-voices', result['backup_voice_advisory'])
+            self.assertNotIn('fallback_voices', read_json(run / result['packet']))
+
+    def test_tts_packet_reports_partial_backup_coverage_before_dispatch(self):
+        run, _, _, client, voice = self._tts_production_fixture(frozen=False)
+        assignments = {model_tasks.ELEVENLABS_V3: {'opening': voice}}
+        result = tts_packet(run, 'Kore', 3, fallback_voices=assignments)
+        self.assertFalse(result['paid_submission'])
+        self.assertEqual(result['backup_voice_coverage'], [
+            {'model': model_tasks.ELEVENLABS_V3, 'missing_speech_ids': ['ending']},
+            {'model': model_tasks.ELEVENLABS_V2, 'missing_speech_ids': ['opening', 'ending']},
+        ])
+        self.assertIn('manual recovery', result['backup_voice_advisory'])
+        self.assertEqual(read_json(run / result['packet'])['fallback_voices'], assignments)
+        selected = tts_packet(run, 'Kore', 3, ['opening'], {
+            model: {'opening': voice} for model in (model_tasks.ELEVENLABS_V3, model_tasks.ELEVENLABS_V2)})
+        self.assertTrue(all(not route['missing_speech_ids'] for route in selected['backup_voice_coverage']))
+        self.assertNotIn('backup_voice_advisory', selected)
+        client.create.assert_not_called()
 
     def test_audio_default_is_flash_and_pro_does_not_silently_fallback(self):
         client = KieClient(key='fixture-key')
@@ -218,6 +239,22 @@ class ModelRoutingTests(unittest.TestCase):
                 with self.assertRaisesRegex(WorkflowError, 'Explicit rejection must match'):
                     prepare_tts_fallback(
                         run, packet_path, unknown_job_id, speech_ids=['one'], elevenlabs_voices=voice_flags[:1])
+
+                rate_limited_packet = read_json(run / packet_path)
+                rate_limited = {**undispatched, 'state': 'failed', 'packet': packet_path,
+                                'model': model_tasks.GEMINI_FLASH_TTS,
+                                'packet_sha256': object_hash(rate_limited_packet),
+                                'error': 'KIE code 429: Your call frequency is too high. Please try again later.'}
+                write_json(unknown_job_path, rate_limited)
+                reservation['dispatch']['request_sha256'] = object_hash(rate_limited_packet['payload'])
+                after_rate_limit = prepare_tts_fallback(
+                    run, packet_path, unknown_job_id, speech_ids=['one'], elevenlabs_voices=voice_flags[:1])
+                self.assertEqual(after_rate_limit['model'], model_tasks.ELEVENLABS_V3)
+                self.assertEqual(read_json(unknown_job_path), rate_limited)
+                rate_limited['error'] = 'KIE HTTP 429: Unexpected gateway response'
+                write_json(unknown_job_path, rate_limited)
+                with self.assertRaisesRegex(WorkflowError, 'Reconcile outstanding'):
+                    prepare_tts_fallback(run, packet_path, job_id, **options)
                 client.assert_not_called()
 
     def test_retired_task_polling_remains_available(self):
@@ -225,6 +262,149 @@ class ModelRoutingTests(unittest.TestCase):
         with patch.object(client, '_request', return_value={'state': 'success'}) as request:
             client.status('old-task')
             self.assertIn('recordInfo', request.call_args.args[0])
+
+    def _tts_production_fixture(self, *, frozen=True):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        run = root / 'runs' / 'fixture'
+        run.mkdir(parents=True)
+        source = run / 'source.mp4'
+        source.write_bytes(b'fixture source')
+        write_json(run / 'run.json', {'source': source.name, 'source_sha256': file_hash(source)})
+        write_json(run / 'inputs/request.json', {'target_language': 'ar'})
+        write_json(run / 'inputs/budget.json', {'source_sha256': file_hash(source), 'reason': 'Test route chain',
+                                               'max_paid_jobs_per_run': 6, 'max_estimated_credits_per_run': 60})
+        write_json(run / 'analysis/inventory.json', {'speech_segments': [
+            {'id': 'opening', 'target_text': 'مرحبًا.', 'caption_policy': 'none',
+             'caption_ids': [], 'caption_reason': 'Fixture has no source captions.'},
+            {'id': 'ending', 'target_text': 'شكرًا.', 'caption_policy': 'none',
+             'caption_ids': [], 'caption_reason': 'Fixture has no source captions.'},
+        ]})
+        voice = 'EXAVITQu4vr4xnSDxMaL'
+        assignments = {model: {'opening': voice, 'ending': voice}
+                       for model in (model_tasks.ELEVENLABS_V3, model_tasks.ELEVENLABS_V2)}
+        budget = budgets.open_request({'authority': 'user', 'authorization_ref': 'fixture-authorization',
+                                       'user_request': 'Test budget', 'mode': 'first', 'source': str(source)}, root)
+        packet = tts_packet(run, 'Kore', 3, fallback_voices=assignments if frozen else None)['packet']
+        client = Mock()
+        client.credits.return_value = 100
+        return run, packet, budget, client, voice
+
+    def test_production_tts_switches_429_then_524_and_resumes_without_duplicate_dispatch(self):
+        run, packet, budget, client, _ = self._tts_production_fixture()
+        packet = tts_packet(run, 'Kore', 3, ['opening'], {
+            model: {'opening': 'EXAVITQu4vr4xnSDxMaL'}
+            for model in (model_tasks.ELEVENLABS_V3, model_tasks.ELEVENLABS_V2)})['packet']
+
+        def create(payload, **kwargs):
+            budgets.authorize_request('https://api.kie.ai/api/v1/jobs/createTask', payload)
+            if payload['model'] == model_tasks.GEMINI_FLASH_TTS:
+                raise ApiError('KIE code 429: Your call frequency is too high. Please try again later.')
+            return payload['model']
+
+        client.create.side_effect = create
+        original = model_tasks.submit(run, packet, client)
+        original_job = original['job']
+        self.assertIsNone(original['task_id'])
+        first = advance_tts_fallback(run, original, client)['automatic_tts_fallback'][0]
+        self.assertEqual(first['model'], model_tasks.ELEVENLABS_V3)
+        self.assertEqual(first['state'], 'submitted')
+        client.status.return_value = {'state': 'generating'}
+        self.assertEqual(workflow.poll(run, first['job'], client=client,
+                                       auto_tts_fallback=True)['state'], 'generating')
+        self.assertEqual(client.create.call_count, 2)
+        client.status.return_value = {'state': 'fail', 'failCode': '524', 'creditsConsumed': 0}
+        inspection = workflow.poll(run, first['job'], client=client)
+        self.assertEqual(inspection['tts_fallback']['model'], model_tasks.ELEVENLABS_V2)
+        self.assertEqual(client.create.call_count, 2)
+        resumed = workflow.poll_batch(run, [first['job'], original_job], client,
+                                      auto_tts_fallback=True)
+        self.assertTrue(resumed['new_paid_submission'])
+        second = resumed['jobs'][0]['automatic_tts_fallback'][0]
+        self.assertEqual(second['model'], model_tasks.ELEVENLABS_V2)
+        self.assertEqual(resumed['jobs'][1]['automatic_tts_fallback'][0]['job'], second['job'])
+        self.assertEqual([call.args[0]['model'] for call in client.create.call_args_list],
+                         [model_tasks.GEMINI_FLASH_TTS, model_tasks.ELEVENLABS_V3, model_tasks.ELEVENLABS_V2])
+        self.assertEqual(budgets.for_run(run)['id'], budget['id'])
+        reservations = budgets.for_run(run)['reservations']
+        self.assertEqual(reservations[original_job]['reserved_credits'], 3)
+        self.assertIsNone(reservations[original_job]['actual_credits'])
+        self.assertEqual(reservations[first['job']]['actual_credits'], 0)
+        self.assertEqual(reservations[second['job']]['reserved_credits'], 12)
+
+    def test_production_tts_leaves_unplanned_voices_and_overlapping_unknown_requests_for_recovery(self):
+        run, packet, _, client, voice = self._tts_production_fixture(frozen=False)
+        client.create.return_value = 'fixture-task'
+        primary = model_tasks.submit(run, packet, client)
+        client.status.return_value = {'state': 'fail', 'failCode': '524', 'creditsConsumed': 0}
+        legacy = workflow.poll(run, primary['job'], client=client, auto_tts_fallback=True)
+        self.assertIn('tts_fallback', legacy)
+        self.assertNotIn('automatic_tts_fallback', legacy)
+        self.assertEqual(client.create.call_count, 1)
+        current = tts_packet(run, 'Kore', 3, fallback_voices={
+            model_tasks.ELEVENLABS_V3: {'opening': voice}})['packet']
+        prior = tts_packet(run, 'Aoede', 3, ['opening'])['packet']
+        client.create.side_effect = ApiError('KIE HTTP 524: timeout', ambiguous=True)
+        with self.assertRaises(ApiError):
+            model_tasks.submit(run, prior, client)
+        client.create.side_effect = None
+        frozen = model_tasks.submit(run, current, client)
+        receipt = workflow.poll(run, frozen['job'], client=client, auto_tts_fallback=True)
+        self.assertEqual([take['state'] for take in receipt['automatic_tts_fallback']],
+                         ['blocked', 'needs_backup_voice'])
+        self.assertIn('Reconcile outstanding', receipt['automatic_tts_fallback'][0]['reason'])
+        self.assertEqual(client.create.call_count, 3)
+
+    def test_prior_rate_limit_reservation_does_not_block_fallback_after_gemini_timeouts(self):
+        run, _, budget, client, voice = self._tts_production_fixture()
+        rejected_packet = tts_packet(run, 'Aoede', 3, ['opening'])['packet']
+        first_timeout_packet = tts_packet(run, 'Charon', 3, ['opening'])['packet']
+        latest_packet = tts_packet(run, 'Kore', 3, ['opening'],
+                                   fallback_voices={model_tasks.ELEVENLABS_V3: {'opening': voice}})['packet']
+        task_ids = iter(['gemini-first', 'gemini-latest', 'backup-task'])
+
+        def create(payload, **kwargs):
+            budgets.authorize_request('https://api.kie.ai/api/v1/jobs/createTask', payload)
+            if client.create.call_count == 1:
+                raise ApiError('KIE code 429: Your call frequency is too high. Please try again later.')
+            return next(task_ids)
+
+        client.create.side_effect = create
+        client.status.return_value = {'state': 'fail', 'failCode': '524', 'creditsConsumed': 0}
+        rejected = model_tasks.submit(run, rejected_packet, client)
+        rejected_path = run / 'jobs' / f"{rejected['job']}.json"
+        frozen_rejection = read_json(rejected_path)
+        initial_timeout = model_tasks.submit(run, first_timeout_packet, client)
+        workflow.poll(run, initial_timeout['job'], client=client)
+        latest = model_tasks.submit(run, latest_packet, client)
+        result = workflow.poll(run, latest['job'], client=client, auto_tts_fallback=True)
+        backup = result['automatic_tts_fallback'][0]
+        self.assertEqual((backup['model'], backup['task_id']), (model_tasks.ELEVENLABS_V3, 'backup-task'))
+        repeated = workflow.poll(run, latest['job'], client=client, auto_tts_fallback=True)
+        self.assertEqual(repeated['automatic_tts_fallback'][0]['job'], backup['job'])
+        self.assertEqual(client.create.call_count, 4)
+        self.assertEqual(read_json(rejected_path), frozen_rejection)
+        current_budget = budgets.for_run(run)
+        self.assertEqual(current_budget['id'], budget['id'])
+        self.assertIsNone(current_budget['reservations'][rejected['job']]['actual_credits'])
+        self.assertEqual(current_budget['reservations'][rejected['job']]['reserved_credits'], 3)
+
+    def test_production_tts_recovers_hash_bound_combined_backup_as_one_take(self):
+        run, packet, _, client, voice = self._tts_production_fixture()
+        client.create.side_effect = ['primary-task', 'backup-task']
+        original = model_tasks.submit(run, packet, client)
+        client.status.return_value = {'state': 'fail', 'failCode': '524', 'creditsConsumed': 0}
+        workflow.poll(run, original['job'], client=client)
+        combined = prepare_tts_fallback(run, packet, original['job'], combine=True,
+                                        elevenlabs_voices=[f'opening={voice}', f'ending={voice}'])
+        backup = model_tasks.submit(run, combined['packets'][0]['packet'], client)
+        receipt = workflow.poll(run, original['job'], client=client, auto_tts_fallback=True)
+        self.assertEqual([take['job'] for take in receipt['automatic_tts_fallback']], [backup['job']] * 2)
+        self.assertTrue(all(take['speech_ids'] == ['opening', 'ending']
+                            for take in receipt['automatic_tts_fallback']))
+        self.assertFalse(receipt['new_paid_submission'])
+        self.assertEqual(client.create.call_count, 2)
 
     def test_retired_asr_size_is_blocked_before_download_or_inference(self):
         import tempfile

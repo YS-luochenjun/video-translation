@@ -103,14 +103,15 @@ class SubmissionClosureTests(unittest.TestCase):
         self.assertEqual(fireplay_monitor.followups(self.root), [])
         result=fireplay.dispatch(fixtures.CODE, root=self.root)
         self.assertEqual(result['state'],'returned')
-        self.assertIn('do not poll',result['next'])
+        self.assertIn('Fireplay acceptance is verified',result['next'])
 
     def test_current_project_policy_delegates_youtube_after_complete_handoff(self):
         policy=json.loads((fixtures.PROJECT/'config/fireplay-youtube-routing.json').read_text())
         write_json(self.root/'config/fireplay-youtube-routing.json',policy)
         self.assertFalse(policy.get('require_enqueue_evidence',False))
         self.assertFalse(policy.get('require_completed_upload',False))
-        self.assertTrue(json.loads((fixtures.PROJECT/'config/fireplay-intake.json').read_text())['publication']['youtube_auto_upload'])
+        self.assertEqual(policy['mode'], 'platform_owned')
+        self.assertNotIn('youtube_auto_upload', json.loads((fixtures.PROJECT/'config/fireplay-intake.json').read_text())['publication'])
         self.assertTrue(self.completion()['complete'])
         self.assertTrue(fireplay_submission.completion_gate(self.record(),self.root)['can_close'])
         self.assertEqual(fireplay_monitor.followups(self.root),[])

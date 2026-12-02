@@ -177,9 +177,6 @@ class FireplayTests(unittest.TestCase):
         defaults['publication'].pop('upload_metadata', None)
         defaults['designer_selection']['tag'] = '二创'
         write_json(defaults_path, defaults)
-        # Historical connector outboxes retain their original protocol. Current
-        # mandatory routing is tested independently in test_fireplay_youtube.
-        write_json(self.root / 'config/fireplay-youtube-routing.json', {'require_requirement_group': False})
         self.snap = fixture()
         # Keep unit tests offline while retaining public_url's private-IP checks.
         dns = patch('video_localizer.kie.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
@@ -253,10 +250,30 @@ class FireplayTests(unittest.TestCase):
         result = fireplay.receipt(CODE, batch['id'], {'response': {'results': rows}}, self.root)
         self.assertEqual(result['verified'], ['import-2'])
         self.assertEqual(result['unresolved'], ['import-1'])
+        outbox_path = self.root / 'state/fireplay' / CODE / 'return-1.json'
+        outbox = read_json(outbox_path)
+        self.assertEqual(outbox.pop('pending_import_operations'), ['import-1'])
+        self.assertEqual(outbox['pending_locales'], ['es'])
+        outbox['pending_locales'] = []
+        write_json(outbox_path, outbox)
+        partial_binding = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual(partial_binding['id'], 'bind')
+        self.assertEqual(partial_binding['arguments']['items'][0]['material_ids'], [RID])
         result = fireplay.receipt(CODE, batch['id'], {'response': {'results': [
             {'item_index': 0, 'success': True, 'material_imported': True, 'material_id': MID}]}}, self.root)
         self.assertEqual(result['state'], 'verified')
-        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['operation']['id'], 'bind')
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['state'], 'needs_reconciliation')
+        fireplay.receipt(CODE, 'bind', {'response': {'success': True}, 'verification': {
+            'serverTime': utc_now(), 'items': [{'id': RID, 'materials': [{'id': RID}]}]}}, self.root)
+        status = fireplay.status(CODE, self.root)
+        self.assertEqual(status['delivery_coverage'][1]['bound_locales'], ['ko'])
+        self.assertEqual(status['delivery_coverage'][1]['missing_locales'], ['es'])
+        self.assertFalse(status['whole_requirement_complete'])
+        full_binding = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual(full_binding['arguments']['items'][0]['material_ids'], [MID, RID])
+        fireplay.receipt(CODE, 'bind', {'response': {'success': True}, 'verification': {
+            'serverTime': utc_now(), 'items': [{'id': RID, 'materials': [{'id': RID}, {'id': MID}]}]}}, self.root)
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['state'], 'returned')
 
     def test_batch_import_rejects_ambiguous_index_without_verifying_items(self):
         self.returned_setup()
@@ -340,6 +357,130 @@ class FireplayTests(unittest.TestCase):
         self.assertEqual(operation['tool'], 'material_r2_presign_upload')
         self.assertIsNone(operation['materialize'])
 
+    def test_batch_presign_journals_once_and_receipts_match_frozen_files(self):
+        self.returned_setup(upload_route='presign')
+        path = self.root / 'state/fireplay' / CODE / 'return-1.json'
+        preview = fireplay.dispatch_presign_batch(CODE, root=self.root)
+        self.assertEqual(preview['state'], 'preview')
+        self.assertEqual(read_json(path)['operations'], {})
+        dispatch = fireplay.dispatch_presign_batch(CODE, True, self.root)
+        batch = dispatch['operation']
+        self.assertEqual(batch['operation_ids'], ['upload-1', 'upload-2'])
+        self.assertEqual(len(dispatch['transfers']), 2)
+        self.assertEqual(fireplay.dispatch_presign_batch(CODE, True, self.root)['state'], 'insufficient_ready_presigns')
+        self.assertEqual(fireplay.dispatch(CODE, True, self.root, package_index=1)['state'], 'needs_reconciliation')
+        first, second = batch['arguments']['items']
+        rows = [
+            {**second, 'resourceId': THREAD, 'publicUrl': 'https://example.com/ko.mp4'},
+            {**first, 'resourceId': RESOURCE, 'publicUrl': 'https://example.com/es.mp4',
+             'putUrl': 'https://example.com/upload?signature=private'},
+        ]
+        transfer = {'completed': True, 'http_status': 200, 'bytes': first['file_size'],
+                    'sha256': dispatch['transfers'][0]['sha256']}
+        spec = {'presign_batch_id': batch['id'], 'response': {'success': True, 'items': rows},
+                'transfer': transfer}
+        with self.assertRaisesRegex(WorkflowError, 'dispatched batch ID'):
+            fireplay.receipt(CODE, 'upload-1', {**spec, 'presign_batch_id': 'other'}, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'exact file name and size'):
+            fireplay.receipt(CODE, 'upload-1', {**spec, 'response': {'items': rows[:1]}}, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'distinct resource and URL'):
+            duplicate = {**rows[0], 'resourceId': RESOURCE}
+            fireplay.receipt(CODE, 'upload-1', {**spec, 'response': {'items': [duplicate, rows[1]]}}, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'successful binary PUT'):
+            fireplay.receipt(CODE, 'upload-1', {**spec, 'transfer': {}}, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'complete file byte count'):
+            fireplay.receipt(CODE, 'upload-1', {**spec, 'transfer': {**transfer, 'bytes': 1}}, self.root)
+        verified = fireplay.receipt(CODE, 'upload-1', spec, self.root)
+        self.assertEqual(verified['result']['resourceId'], RESOURCE)
+        self.assertEqual(fireplay.receipt(CODE, 'upload-1', spec, self.root), verified)
+        self.assertEqual(read_json(path)['operations']['upload-2']['state'], 'unknown')
+        for receipt_path in path.with_name('receipts').glob('1-upload-1*.json'):
+            self.assertNotIn('signature=private', receipt_path.read_text())
+
+    def test_batch_presign_keeps_single_or_legacy_routes_independent(self):
+        self.returned_setup(upload_route='presign')
+        path = self.root / 'state/fireplay' / CODE / 'return-1.json'
+        outbox = read_json(path)
+        outbox['packages'][1]['upload_route'] = 'bytes'
+        write_json(path, outbox)
+        result = fireplay.dispatch_presign_batch(CODE, True, self.root)
+        self.assertEqual(result['ready'], ['upload-1'])
+        self.assertEqual(read_json(path)['operations'], {})
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root, package_index=2)['operation']['tool'],
+                         'material_r2_upload_from_bytes')
+
+    def test_fifteen_reviewed_locales_use_one_presign_one_import_and_one_binding(self):
+        locales = ('ar', 'de', 'en', 'es', 'fr', 'hi', 'id', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'th', 'tr')
+        for view in ('summary', 'brief'):
+            self.snap[view]['items'][0].update(locales=list(locales), quantity=len(locales))
+        self.returned_setup(upload_route='presign', locales=locales)
+
+        dispatch = fireplay.dispatch_presign_batch(CODE, True, self.root)
+        presign = dispatch['operation']
+        self.assertEqual(len(presign['arguments']['items']), len(locales))
+        resources = [f'00000000-0000-4000-8000-{number:012x}' for number in range(1, len(locales) + 1)]
+        rows = [{**item, 'resourceId': resource, 'publicUrl': f'https://example.com/{resource}.mp4'}
+                for item, resource in zip(presign['arguments']['items'], resources)]
+        for item, transfer in zip(presign['arguments']['items'], dispatch['transfers']):
+            spec = {'presign_batch_id': presign['id'], 'response': {'items': list(reversed(rows))},
+                    'transfer': {'completed': True, 'http_status': 200, 'bytes': item['file_size'],
+                                 'sha256': transfer['sha256']}}
+            fireplay.receipt(CODE, transfer['operation_id'], spec, self.root)
+
+        imported = fireplay.dispatch_import_batch(CODE, True, self.root)['operation']
+        self.assertEqual([item['resource_id'] for item in imported['arguments']['items']], resources)
+        material_ids = [f'00000000-0000-4000-8000-{number:012x}' for number in range(101, 101 + len(locales))]
+        receipt = {'response': {'results': [
+            {'item_index': index, 'material_id': material_id, 'success': True, 'material_imported': True}
+            for index, material_id in reversed(list(enumerate(material_ids)))]}}
+        verified = fireplay.receipt(CODE, imported['id'], receipt, self.root)
+        self.assertEqual(verified['verified'], imported['operation_ids'])
+
+        binding = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual(binding['arguments']['items'], [{'requirement_id': RID, 'material_ids': material_ids}])
+        fireplay.receipt(CODE, 'bind', {'response': {'success': True}, 'verification': {
+            'serverTime': utc_now(), 'items': [{'id': RID, 'materials': [{'id': item} for item in material_ids]}]}},
+            self.root)
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['state'], 'returned')
+
+    def test_frozen_publication_judgment_survives_import_retry_policy_change(self):
+        self.returned_setup()
+        box = read_json(self.root / 'state/fireplay' / CODE / 'return-1.json')
+        package = box['packages'][0]
+        frozen = {'mode': 'bounded_best_available_publication', 'review_sha256': 'original',
+                  'authority': {'authorization_ref': 'fixture', 'completion': {'coverage': 'all'}}}
+        package['publication_acceptance'] = frozen
+        current = copy.deepcopy(frozen)
+        current['authority']['completion']['unknown_import_retry'] = {'max_additional_attempts': 1}
+        with patch('video_localizer.fireplay_publication.eligible', return_value=current):
+            fireplay._verify_frozen_package(CODE, self.record(), package, self.root, {})
+            current['review_sha256'] = 'changed'
+            with self.assertRaisesRegex(WorkflowError, 'Publication judgment changed'):
+                fireplay._verify_frozen_package(CODE, self.record(), package, self.root, {})
+        self.assertNotIn('unknown_import_retry', frozen['authority']['completion'])
+
+    def test_frozen_publication_judgment_survives_platform_owned_youtube_migration(self):
+        self.returned_setup()
+        box = read_json(self.root / 'state/fireplay' / CODE / 'return-1.json')
+        package = box['packages'][0]
+        frozen = {
+            'review_sha256': 'original',
+            'authority': {
+                'completion': {'routing_policy': 'config/fireplay-youtube-routing.json: platform_managed'},
+                'submission_consent': {'actions': ['import', 'request_youtube_auto_upload', 'bind_requirement']},
+            },
+        }
+        package['publication_acceptance'] = frozen
+        current = copy.deepcopy(frozen)
+        current['authority']['completion']['routing_policy'] = 'config/fireplay-youtube-routing.json: platform_owned'
+        current['authority']['submission_consent']['actions'].remove('request_youtube_auto_upload')
+        with patch('video_localizer.fireplay_publication.eligible', return_value=current):
+            fireplay._verify_frozen_package(CODE, self.record(), package, self.root, {})
+            current['authority']['submission_consent']['actions'].remove('bind_requirement')
+            with self.assertRaisesRegex(WorkflowError, 'Publication judgment changed'):
+                fireplay._verify_frozen_package(CODE, self.record(), package, self.root, {})
+        self.assertIn('request_youtube_auto_upload', frozen['authority']['submission_consent']['actions'])
+
     def test_successful_mcp_import_reuses_receipt_without_material_detail(self):
         self.returned_setup()
         fireplay.dispatch(CODE, True, self.root)
@@ -376,22 +517,22 @@ class FireplayTests(unittest.TestCase):
                 self.assertEqual(result['operation']['arguments'], {'material_id': MID})
                 write_json(batch, saved)
 
-    def test_library_only_brief_preserves_sharing_and_skips_youtube(self):
+    def test_library_import_preserves_sharing_with_legacy_youtube_note(self):
         self.snap['brief']['items'][0]['description'] += '\n无需传yt'
         self.returned_setup()
         fireplay.dispatch(CODE, True, self.root)
         self.verify_upload('upload-1')
         operation = fireplay.dispatch(CODE, True, self.root)['operation']
-        self.assertEqual(operation['arguments']['VedioSouce'], 'Other')
+        self.assertEqual(set(operation['arguments']), {'items'})
         self.assertEqual(operation['arguments']['items'][0]['shared_dept_id'], 'test')
         imported = fireplay.receipt(CODE, 'import-1', {'response': {'items': [{'material_id': MID}]}}, self.root)
-        self.assertEqual(imported['result']['youtube_status'], 'not_requested')
+        self.assertEqual(imported['result']['material_id'], MID)
         fireplay.dispatch(CODE, True, self.root)
         verified = fireplay.receipt(CODE, 'verify-1', {'response': {'material': {
             'id': MID, 'name': CODE + '-es', 'isPublic': False, 'sharedDeptId': 'test',
             'tags': [{'name': 'es'}, {'name': 'crush'}],
         }}}, self.root)
-        self.assertEqual(verified['result']['youtube_status'], 'not_requested')
+        self.assertEqual(verified['result']['shared_dept_id'], 'test')
 
     def test_default_presign_avoids_full_video_json_and_preserves_frozen_bytes_route(self):
         frozen_spec = self.returned_setup()
@@ -429,7 +570,7 @@ class FireplayTests(unittest.TestCase):
         self.assertIsNone(operation['tool'])
         self.assertIsNone(operation['materialize'])
         self.assertEqual(operation['arguments']['host_action'], 'supported_web_upload')
-        self.assertTrue(operation['arguments']['youtube_auto_upload'])
+        self.assertNotIn('youtube_auto_upload', operation['arguments'])
         self.assertNotIn('arguments_file', operation)
         self.assertEqual(fireplay.dispatch(CODE, True, self.root)['state'], 'needs_reconciliation')
         self.verify_upload('upload-1')
@@ -1094,8 +1235,8 @@ class FireplayTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'All requested languages'):
             fireplay.prepare_return(CODE, spec, self.root)
 
-    def partial_setup(self):
-        spec = self.returned_setup()
+    def partial_setup(self, **options):
+        spec = self.returned_setup(**options)
         (self.root / 'state/fireplay' / CODE / 'return-1.json').unlink()
         return spec
 
@@ -1245,8 +1386,56 @@ class FireplayTests(unittest.TestCase):
         self.assertEqual(extended['operations'], before['operations'])
         self.assertEqual(extended['packages'][0], before['packages'][0])
         self.assertEqual(set(extended['pending_locales']), {'es', 'ko'})
-        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['state'], 'needs_reconciliation')
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root, package_index=1)['state'], 'needs_reconciliation')
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['operation']['id'], 'upload-2')
         self.assertEqual(fireplay.dispatch(CODE, root=self.root, package_index=2)['operation']['id'], 'upload-2')
+
+    def test_partial_binding_preserves_prior_binding_and_unknown_import(self):
+        for view in ('summary', 'brief'):
+            self.snap[view]['items'][0].update(locales=['es', 'kr', 'fr'], quantity=3)
+        spec = self.partial_setup(locales=('es', 'ko', 'fr'))
+        partial = {**spec, 'partial': True}
+        path = self.root / 'state/fireplay' / CODE / 'return-1.json'
+        fireplay.prepare_return(CODE, {**partial, 'packages': spec['packages'][:1]}, self.root)
+        self.complete_partial_locale(1, 'es', MID, [MID])
+        fireplay.prepare_return(CODE, {**partial, 'packages': spec['packages'][1:2]}, self.root)
+        fireplay.dispatch(CODE, True, self.root)
+        self.verify_upload('upload-2')
+        original = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual(original['id'], 'import-2')
+        before = read_json(path)
+        next_spec = {**partial, 'packages': spec['packages'][2:]}
+        with self.assertRaisesRegex(WorkflowError, 'preserve and reconcile'):
+            fireplay.prepare_return(CODE, next_spec, self.root)
+        extended = fireplay.prepare_return(CODE, {**next_spec, 'append_pending_locales': True}, self.root)
+        self.assertEqual(extended['operations'], before['operations'])
+        self.assertEqual(extended['binding_history'], before['binding_history'])
+        self.assertEqual(extended['packages'][:2], before['packages'])
+        self.assertEqual(extended['pending_import_operations'], ['import-2'])
+        self.complete_partial_locale(3, 'fr', THREAD, [MID, THREAD])
+        partial_bound = read_json(path)
+        self.assertEqual(partial_bound['operations']['import-2'], original)
+        self.assertEqual(partial_bound['pending_locales'], ['ko'])
+        record = self.record()
+        video = record['videos'][0]
+        self.assertEqual(fireplay_submission.coverage(record, video, self.root)['bound_locales'], ['es', 'fr'])
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['state'], 'needs_reconciliation')
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['operation']['id'], 'import-2')
+        recovered_id = '01a1396c-7410-7002-b480-4d535a387a57'
+        fireplay.receipt(CODE, 'import-2', {'response': {'material_id': recovered_id}}, self.root)
+        self.assertEqual(fireplay.dispatch(CODE, True, self.root)['operation']['id'], 'verify-2')
+        fireplay.receipt(CODE, 'verify-2', {'response': {'material': {
+            'id': recovered_id, 'name': CODE + '-ko', 'isPublic': False,
+            'sharedDeptId': 'test', 'tags': ['ko', 'crush']}}}, self.root)
+        renewed = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual(renewed['arguments']['items'][0]['material_ids'], [MID, recovered_id, THREAD])
+        self.assertEqual(fireplay.dispatch(CODE, True, self.root)['state'], 'needs_reconciliation')
+        self.assertEqual(read_json(path)['binding_history'][-1], partial_bound['operations']['bind'])
+        fireplay.receipt(CODE, 'bind', {'response': {'success': True}, 'verification': {
+            'serverTime': utc_now(), 'items': [{'id': RID, 'materials': [
+                {'id': item} for item in (MID, THREAD, recovered_id)]}]}}, self.root)
+        self.assertEqual(fireplay.dispatch(CODE, root=self.root)['state'], 'returned')
+        self.assertTrue(fireplay_submission.coverage(record, video, self.root)['complete'])
 
     def test_partial_return_cannot_bypass_a_quality_hold(self):
         spec = self.partial_setup()
@@ -1421,7 +1610,7 @@ class FireplayTests(unittest.TestCase):
             fireplay.dispatch(CODE, True, self.root)
             self.verify_upload(f'upload-{i}')
             request = fireplay.dispatch(CODE, True, self.root)['operation']
-            self.assertEqual(request['arguments']['VedioSouce'], 'YouTube')
+            self.assertEqual(set(request['arguments']), {'items'})
             self.assertEqual(request['arguments']['items'][0]['shared_dept_id'], 'test')
             self.assertEqual(request['arguments']['items'][0]['tags'], [('es', 'ko')[i - 1], 'crush'])
             self.assertEqual(request['arguments']['items'][0]['name'], CODE + '-' + ('es', 'ko')[i - 1])

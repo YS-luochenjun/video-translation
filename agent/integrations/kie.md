@@ -10,7 +10,11 @@
 | 目标语言配音 | 以 `config/model-routing.json` 的 `tts` 为准 | 口播定稿后用 `tts-packet` 生成请求，再用 `model-task --execute` 提交 |
 | 原视频编辑 | `wan/3-0-video` | Codex 图片处理与本地合成无法满足连续运动要求时，使用 `model_edit` 路线，先 `packet` 再 `submit --execute` |
 
-主用模型失败后，按 `config/model-routing.json` 中 `tts_recovery.fallbacks` 的顺序选择兼容目标语种的备选。`poll` 确认配置中的临时错误、终态失败且实扣为零，或同一 run 收到配置列明的明确建任务拒绝且未返回 taskId 时，运行 `tts-fallback RUN CURRENT_GEMINI_PACKET FAILED_JOB --speech-id LINE_ID --voice LINE_ID=VOICE_ID`。明确拒绝须核对原请求包与账本派发指纹，旧费用未知预留继续占用原账本，直接切换下一不同模型。每句使用经官方接口核对的声线 ID。`--failed-run` 可引用同一原片、同一请求账本的已结算故障证据。已有合格录音直接复用，已受理任务查原 taskId。费用未结算时保留预留，原请求包哈希能证明句子不重叠时可继续其他句。准备回执列出预计费用，用 `model-task RUN PACKET --execute` 沿原账本提交。
+提交主用模型前，根据角色、目标语种和经核验的声线 ID，给 `tts-packet RUN --voice VOICE --estimate CREDITS --fallback-voices inputs/backup-voices.json` 提供 run 内 JSON。结构为 `{"备用模型名":{"口播ID":"官方声线ID"}}`，给每句预选兼容的备用模型及声线。`model-task RUN PACKET --execute` 和制作中的 `poll RUN JOB` 在符合恢复条件时，沿原请求预算按 `config/model-routing.json` 的 `tts_recovery.fallbacks` 顺序实际提交备用。继续轮询回执 `automatic_tts_fallback` 中的 `job`，以 `speech_ids` 为一条音频实际覆盖的顺序。制作中断后，对原任务再次执行 `poll RUN JOB` 可接续已记录的故障或找到备用任务。仅检查任务时用 `poll --read-only` 或 `batch-status --poll`。
+
+`tts-packet` 的 `backup_voice_coverage` 在付费提交前按兼容路线列出缺备用声线的口播 ID。批量编排也在定稿阶段检查该回执；有已核验声线就补进新包，不等主任务超时后再找。无法预选的句子保留手动恢复，提示不阻断主路线、不证明声线听感，也不重发已受理任务。
+
+恢复条件为临时错误已确认终态且实扣为零，或同一 run 有配置列明的明确建任务拒绝、无 taskId 且账本派发指纹匹配。历史同句任务满足明确拒绝条件时，其未知费用继续占用原账本，备用路线可按剩余额度推进。典型情况是早一次建任务明确返回配置中列明的 `429`，随后 Gemini 返回有 taskId 的终态 `524` 且实扣为零。若只观察到网关超时或不明确的 HTTP 限流响应，先核查同句的原任务与费用。已通过听审的合格录音直接复用，备用模型回执仍须实际听审。旧包或缺少备用声线时，用 `tts-fallback RUN CURRENT_GEMINI_PACKET FAILED_JOB --speech-id LINE_ID --voice LINE_ID=VOICE_ID`。`--failed-run` 可引用同一原片、同一请求账本的已结算故障证据。检查准备回执后用 `model-task RUN PACKET --execute` 提交。
 
 第一备用是 [Dialogue V3](https://docs.kie.ai/market/elevenlabs/text-to-dialogue-v3)，支持一次请求指定多角色。第二备用是 [Multilingual v2](https://docs.kie.ai/market/elevenlabs/text-to-speech-multilingual-v2)，按角色分别使用固定声线。费率、观察到的单笔预留底线与支持语种维护在路由配置。可用 `--combine` 把连续缺失句合在一笔并在实际音轨上重新对齐。v2 的合并限制为同一声线，越南语和泰语由支持这两种语言的 V3 处理。繁中普通话 API 传 `zh`，保留原定稿和语种，并实际听审地区口音。先用代表句验证声音和实扣再扩批。两条备用共用 KIE 和 ElevenLabs，故障可能相关。
 

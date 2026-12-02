@@ -12,9 +12,11 @@
 
 1. 先对代表run执行analyze/context，建立真实inventory，使用已有source-save/source-find缓存原片观察。缓存不复制目标译文或验收。
 2. 按原流程准备无字底片、音轨和字层。底片必须过原有prepared-video门禁。同源资产用交付库恢复/绑定，或 `reuse-neutral TARGET --from-run SOURCE --source-shot ID --target-shot ID` 复用同一源时间段的已审无字底片。它复制独立证据并校验哈希、质量异议与原评审；不重新编码，不复制目标语言译稿/音轨/成片审核。绑定后重建目标plan。
-3. `tts-packet RUN --voice Kore --estimate 2` 从定稿speech_segments生成源绑定请求；可用 `--speech-ids id1 id2` 选择有序子集。声音选型、风格和保守估价仍按任务判断，此命令不付费。检查后用 `model-task RUN 包路径 --execute`。听感、语义覆盖和混音后对齐必做。
+3. 从定稿 `speech_segments` 用 `tts-packet` 生成源绑定请求，可用 `--speech-ids id1 id2` 选择有序子集。按 [KIE 配音切换流程](../integrations/kie.md) 预选备用声线，提交后用制作 `poll` 接续主备任务。听感、语义覆盖和混音后对齐必做。
+   批量组合备用分句或使用自定义合成时，先在 doctor 验证的执行器上实际跑一语的短链路（备用音频解码、拼接/混音与字幕试渲染）。FFmpeg 过滤器中的小数秒写完整，例如 `pad_dur=0.22`，不要用 `.22`。一个语种出现共用参数错误时先修共用步骤并通过短测，再恢复其他语种；不要把同一错误广播到全批，也不要重发已成功的配音任务。
 4. `production RUN` 串联计划、渲染、原尺寸视觉对照、抽证据、quality。新视觉证据默认pending；按[视觉门禁](visual-review.md)完成逐实例观察以及整片/字幕实际观测后重跑。缺inventory或实际评审时暂停对应阶段，立即补齐清单或评审，再继续该步骤；其他可执行工作同时推进。加 `--deliver` 交付通过者，已有实际finalization规格时按最终输出合同交付最佳完整版本，保留delivered_with_issues。现有build_repair_master、mix_localized_narration、OCR/ASR和分离脚本继续共用。
 5. 扩语种前执行 `work-packet RUN --stage neutral`，按 stage_focus 在整幅原片、底片和代表译片上核对困难时段，尤其看原文字框外的效果和非文字区域。代表性困难镜头优先选最影响广告信息或观看的实例，并在正常播放中检查相邻切镜和次要菜单。严格模式仍需实际代表片评审后执行 `batch-approve demo`。快速模式在代表片已经形成完整、可解码的 best-available 输出且没有有效严重质量阻断时，系统自动记录带限制的放行证据并继续其他语种，不把它写成听审通过或用户验收。
+   代表片制作或等待期间，其他语言可先做不依赖放行的定稿、时间窗、备用声线和字形短样；准备不等于批准批量重编码或共用底片。代表片实际放行后立即扩展，代表片归档、外部上传和平台绑定都不是其他语言启动准备的条件。
    有需翻译画面文字时，按[片头、标题与片尾样式要求](../../docs/source-typography.md#标题花字与艺术字优先还原)检查代表片各高视觉优先级实例，再选择最易漏检的实例（运动、遮挡、描边、淡出或 CTA），说明为何它比其他镜头难。执行 `pilot-compare RUN --instance ID --base 同时轴全长底片路径 --video 当前代表译片路径`。路径相对 run。当前候选已登记分段底片时省略 `--base`，按原有帧映射拼接该时间段。播放返回的连续全幅三联片（原片、无字底片、译片）；同时核查字框外及前后景、字号描边位置、进入与退出。复制返回的 report_template 到 `review/pilot-review.json`，填写实际观察。通过填 clear；发现共用问题先在原额度内修底并对新版本重验。到界时记录 limitation，填 best_available，用正式完整译片执行原有 finalize 和 `batch-approve --best-available`。确实没有可用全长底片时用 `--base-limit 原因` 对照原片与译片并记录无法验证项，只可走带限制放行。纯人声场景沿原配音审核。Fireplay 手动编排的多语种同样先完成这个代表片检查。
 6. 各语言自己的译稿、音轨、时轴、字层就绪后 `batch-run demo --deliver`。代表语言未放行仍停在显式检查点；已放行后，单个语言待审或异常不饿死其他语言，逐项继续并返回准确pending_runs。带瑕疵完整输出计为本地已完成，不冒称quality通过；全批本地完成且存在该类输出时为completed_with_issues。非代表语言每次仍重验当前代表版本，变化后须重新审核，各语言依然逐一quality。到界的完整fast代表片可 `batch-approve demo --best-available` 放行，明确不批准其底片或质量。批次完成不是Fireplay提交完成，外部完整矩阵另查。
 

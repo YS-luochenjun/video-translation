@@ -159,9 +159,10 @@ def advance_batch(batch_id, deliver=False, root=ROOT):
 
 
 @guarded
-def tts_packet(run, voice, estimate, speech_ids=None):
+def tts_packet(run, voice, estimate, speech_ids=None, fallback_voices=None):
     from . import model_tasks
     from .model_routing import selected as selected_model
+    from .tts_recovery import fallback_voice_coverage, validate_fallback_voices
     inventory = read_json(run / 'analysis/inventory.json')
     lines = inventory.get('speech_segments', [])
     ids = speech_ids or [line['id'] for line in lines]
@@ -183,7 +184,19 @@ def tts_packet(run, voice, estimate, speech_ids=None):
             'purpose': 'Narration from finalized speech copy; alignment and actual listening/review remain required',
             'estimated_credits': estimate, 'speech_ids': ids,
             'payload': {'model': model, 'input': inputs}}
+    if fallback_voices is not None:
+        validate_fallback_voices(run, model, ids, fallback_voices)
+        data['fallback_voices'] = fallback_voices
     relative = 'inputs/tts-' + object_hash(data)[:16] + '.json'
     write_json(run / relative, data)
     model_tasks.packet(run, relative)
-    return {'packet': relative, 'paid_submission': False, 'next': 'Inspect model-task packet; submit only if the selected voice/style and budget fit the task'}
+    result = {'packet': relative, 'paid_submission': False,
+              'next': 'Inspect model-task packet; submit only if the selected voice/style and budget fit the task'}
+    if model in model_tasks.GEMINI_TTS_MODELS:
+        coverage = fallback_voice_coverage(run, locale, ids, fallback_voices)
+        result['backup_voice_coverage'] = coverage
+        if any(route['missing_speech_ids'] for route in coverage):
+            result['backup_voice_advisory'] = (
+                'Before primary dispatch, fill missing verified voice IDs with --fallback-voices when available; '
+                'otherwise retain the manual recovery path. This check does not submit or block the primary task.')
+    return result

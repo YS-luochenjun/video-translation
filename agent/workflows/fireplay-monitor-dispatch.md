@@ -12,9 +12,9 @@
 
 ## 补交与经验收尾
 
-负责聊天按编号接入的质量、partial:true、固定入库/共享/标签/命名/绑定及unknown保护继续；不在deliver后再问已授权提交同意。当前platform_managed路由不强制账号/任务组核验，受理绑定后不跟踪YouTube进度，不为缺链接重传。大面积撕裂等严重问题仍阻断对应版本；有界最佳完整成品带普通不合格可按真实发布审查提交，内部revise保留。
+负责聊天按编号接入的质量、partial:true、固定入库/共享/标签/命名/绑定及unknown保护继续。既有固定提交授权可直接使用。Fireplay 平台协调 YouTube 上传。大面积撕裂等严重问题仍阻断对应版本。有界最佳完整成品带普通不合格可按真实发布审查提交，内部revise保留。
 
-status.publication_followups逐项导航未完整交付的原片/语种。`production_initialization=not_initialized` 表示该原片尚无已登记制作成员；结合真实会话状态识别首轮提前退出，不能当作已经制作。`initialized` 仅证明已初始化，不代表正在运行或已经交付。auto_return的ready_locales先提交，review_locales做实际发布审查，production_locales和blocked_locales持续制作/修复；不因尚有缺项而等全部就绪。普通不合格按有界最佳成品政策提交，严重损坏仍阻断对应版本；真实文件上传超时先核对已有ID，再按既有额外两次授权有界重传，不能重发未知付费模型。全部本地绑定齐全但尚缺整项平台读回时，verify_completion要求真实delivery视图执行fireplay-completion-check，再fireplay-close；不跟踪YouTube。
+status.publication_followups逐项导航未完整交付的原片/语种。`production_initialization=not_initialized` 表示该原片尚无已登记制作成员；结合真实会话状态识别首轮提前退出，不能当作已经制作。`initialized` 仅证明已初始化，不代表正在运行或已经交付。auto_return的ready_locales纳入[整批回传](fireplay-publication.md#整批回传)，review_locales做实际发布审查，production_locales和blocked_locales持续制作/修复。普通不合格按有界最佳成品政策提交，严重损坏仍阻断对应版本。短时故障和次数例外按下文中控恢复决策处理。全部本地绑定齐全但尚缺整项平台读回时，verify_completion要求真实delivery视图执行fireplay-completion-check，再fireplay-close；不跟踪YouTube。
 
 派发由同一原聊天、原账本和持久signals维护。每轮先wait_threads(timeoutMs=0)检查负责聊天，正在运行的不重复打断；prepared且空闲时先signal {key}登记unknown，再执行返回的已授权send_message_to_thread，随后signal {key,response:真实发送回执}。unknown必须查原聊天/原请求核对，不按超时自动重发。
 
@@ -25,6 +25,15 @@ sent只表示消息已送达。租约默认120分钟，到期signal_state=owner_
 首轮或恢复轮数秒内结束且真实会话记录没有任何执行工具调用时，先分辨派单措辞、会话工具和正常制作故障。用户于2026-11-25指定制作聊天使用 GPT-6.2 Sol（`codex/gpt-6.2-sol`）。新建及恢复制作聊天按此模型执行，已发起的付费媒体任务和账本沿用原记录。以实际工具调用及制作记录判断恢复。
 
 发现空闲轮次没有执行证据时，用 `read_thread` 读取最近两个轮次并保存完整回执，确认两轮 items 均未分页。`fireplay-monitor signal` 根据真实回执识别连续两个只有回复的已结束轮次，登记 `escalation_required` 和轮次 ID。工作台核对首个待执行命令、宿主工具和在途回执。已取得必要工具持续调用失败的实际回执时，可直接核实故障并进入接替流程。原聊天可恢复时沿原聊天继续。
+
+### 中控恢复决策
+
+`config/fireplay-intake.json.coordinator_recovery` 保存持续授权。完成盯办每轮取一次即时状态。会话在运行时让原负责人继续，之后按原节奏核查。空闲、报错、超时或遇到上限时，核对实际回执与独立可推进范围，由中控台决定并登记恢复。制作会话可执行原权限内的常规动作，额外尝试、付费例外和加额由中控台批准。
+
+- Fireplay 短时故障按回执和服务端建议退避，按[缺项补交](fireplay-publication.md#缺项补交)核对资源、素材和绑定。有匹配素材时复用，仍缺交时让负责人执行有界重传或单项补入库。其他已就绪语种先交。宿主审批或平台权限以实际回执为准。
+- KIE 有任务ID时先查询原任务。限流和超时先检查已接受或已产出记录，可用时选择经过验证的备用模型。确需再次发起已有请求时，中控台依据原任务、回执、可用备选与预计费用批准一次新的尝试，保留原费用及未知占位。每次再失败重新判断，避免在同一已知故障上连发。
+- 制作或返工到默认轮次时，中控台先定位仍可改善的具体缺陷，批准一个有明确变化和验收点的额外轮次。额度不足时沿原账本用 `budget-amend` 增加预计需要的额度。常规加额按原授权执行，额外加额使用当前中控授权引用加唯一决策后缀及真实用户原话，并在本地登记需求、原因、预计费用和实际修改回执。
+- KIE 音频任务的 `model-task --retry-failed` 和正式返工计划支持独立决策文件。由中控台把每条决定写到 `runs/RUN/inputs/coordinator-recovery/DECISION.json`，字段为 `authority:"coordinator"`、`coordinator_thread_id`、配置中的 `authorization_ref`、`code`、`requirement_id`、`content_version`、`video_index`、`run`、`budget`、`reason`、项目相对路径 `evidence_path` 及 `evidence_sha256`。`action:"provider_retry"` 另附要恢复的精确 `job_id`。`action:"full_revision"` 每份不同缺陷证据增加一轮，旧计划仍计数。文件与当前需求不匹配时，默认门禁继续生效。记录派发、结果及待办，生产会话沿原现场执行。
 
 ### 会话故障接替
 

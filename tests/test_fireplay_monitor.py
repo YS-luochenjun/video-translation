@@ -583,7 +583,8 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(first['state'], 'unknown')
         prompt = first['host_action']['arguments']['prompt']
         self.assertIn(f'fireplay-status {CODE}', prompt)
-        self.assertIn("['es', 'ko'] 执行 fireplay-return", prompt)
+        self.assertIn("将已就绪语种 ['es', 'ko'] 纳入", prompt)
+        self.assertIn('整批就绪或符合部分回传条件时执行 fireplay-return', prompt)
         self.assertIn('agent/workflows/fireplay-execution.md', prompt)
         self.assertNotIn(fireplay.continuous_execution_instruction(self.root), prompt)
         self.assertEqual(monitor.signal({'key':task['key']}, self.root), first)

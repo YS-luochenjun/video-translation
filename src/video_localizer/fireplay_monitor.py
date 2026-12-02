@@ -487,7 +487,12 @@ def followups(root=ROOT, owner_thread_id=None):
             matching, ready, review, blocked = [], [], [], []
             if box.exists():
                 outbox = read_json(box)
-                if outbox.get('state') == 'returned':
+                pending_imports = outbox.get('pending_import_operations', [])
+                pending_import_work = pending_imports and any(
+                    f'import-{number}' in pending_imports and item['locale'] in progress['missing_locales']
+                    for number, item in fireplay._active_packages(outbox)
+                )
+                if outbox.get('state') == 'returned' and not pending_import_work:
                     pending_locales = progress['missing_locales']
             if box.exists() and pending_locales is None:
                 operations = outbox.get('operations', {})
@@ -678,10 +683,13 @@ def signal(spec, root=ROOT):
         next_step = {
             'reconcile_return': '核对原 outbox 的未知操作及真实平台回执，再推进可执行的回传。',
             'resume_return': '从原 outbox 的首个未完成回传动作继续，完成后读回绑定。',
-            'auto_return': f'对已就绪语种 {task.get("ready_locales", [])} 执行 fireplay-return 和实际回传。',
+            'auto_return': (
+                f'将已就绪语种 {task.get("ready_locales", [])} 纳入 agent/workflows/fireplay-publication.md 的整批回传，'
+                '核对其余语种，整批就绪或符合部分回传条件时执行 fireplay-return 并完成实际交付。'
+            ),
             'review_publication': (
                 f'对待裁定的正式包 {task.get("review_locales", [])} 执行 fireplay-publication-review，'
-                '通过发布门禁后立即分批回传及读回绑定。'
+                '通过发布门禁后按整批回传流程提交及读回绑定。'
             ),
             'resolve_delivery_blockers': '读取当前发布裁定，执行有证据且可恢复的修正。',
             'verify_completion': '读回 Fireplay 的完整绑定，登记 fireplay-completion-check 后按状态流程推进结案。',
@@ -695,6 +703,7 @@ def signal(spec, root=ROOT):
             f'待交语种 {task["missing_locales"]}，已收口待人工修复 {task.get("paused_locales", [])}。'
             '沿原 run、账本和回传记录继续，先核对未知操作。按 AGENTS.md 的 Fireplay 入口及 '
             'agent/workflows/fireplay-execution.md 持续执行，直至平台核验结案或证实具体阻塞。'
+            '查看对应 run 的 inputs/coordinator-recovery 下有没有当前中控恢复决定。'
             '状态查询和口头承诺仅用于定位，继续执行首个可生产或回传的动作。'
             '确实受阻时记录操作、工具返回和受影响范围。'
             + fireplay.submission_consent_instruction(root)

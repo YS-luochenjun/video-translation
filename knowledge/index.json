@@ -2544,7 +2544,7 @@
       "company_preference": false,
       "status": "active",
       "reviewed_at": "2026-11-24T10:57:58+00:00",
-      "method_sha256": "27002958b9465b3498aff150981b031b5efec7852711737a40ac065730fc26da",
+      "method_sha256": "e733f4497bdb591b582d0f8f102dfc8bddfbc95f7db543e55f7545e7caa02f0a",
       "case": "knowledge/examples/fireplay-completion-recovery-v5",
       "case_manifest_sha256": "de33328a8e429d267f0e68dc31d4e9ffe48a6f45b43d9150a65e2e1c7779eeab",
       "supersedes": "fireplay-completion-recovery-v4",

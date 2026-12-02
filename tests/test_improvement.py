@@ -126,8 +126,9 @@ class ProbeTests(unittest.TestCase):
     def test_sampling_is_bounded_and_keeps_opening_ending_and_high_risk_context(self):
         items = [{'id': f't{i:02}', 'start': i, 'end': i+.5, 'protected_regions': [[1, 1, 2, 2]] if i == 18 else []}
                  for i in range(20)]
+        target_times = [index / 25 for index in range(500)]
         selected, omitted = review_probes.select_times({'text_instances': items,
-            'shots': [{'id': str(i), 'start': i} for i in range(20)]}, 19.96)
+            'shots': [{'id': str(i), 'start': i} for i in range(20)]}, target_times)
         self.assertLessEqual(len(selected), review_probes.MAX_PAIRS)
         self.assertEqual(selected[0]['time'], 0)
         self.assertEqual(selected[-1]['time'], 19.96)

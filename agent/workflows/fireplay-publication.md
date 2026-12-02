@@ -17,22 +17,36 @@
 固定提交持续授权及用户原话统一维护于config/fireplay-publication.json.submission_consent，由fireplay-chat、fireplay-status和巡检恢复消息带入。它包括对应需求组共享，不逐成片、批次或需求再问是否上传/共享。调用时附真实授权来源及当前精确成片/组范围，不新增确认表单。宿主明确拒绝或要求本次人工确认时仍须保留真实拒绝，说明具体操作与原因，不换工具绕过；请求人类处理前先核对当前及原负责聊天是否已有人类明确确认相同范围。项目持续授权不冒充宿主批准或成片质量通过。
 
 1. 刷新summary/brief并register，执行material_sharing_departments获取真实可选组。需求deptId可能带od-前缀，选择接口实际返回且匹配需求组的ID。准备spec：`video_index`、`packages:[{video_index,locale,package:"outputs/..."}]`、`sharing_receipt:实际组列表响应`、`authority:{authorization_ref,source_quote,actions:["upload","import","bind"]}`。按[设计师归属规则](../../knowledge/rules/fireplay-designer-attribution-v3.md)读取当前执行人：排除罗晨钧、邹彬，其余人员作为设计师，用当前tool_catalog查requirement_field_options_query，include_members=true、member_ids=真实执行人ID，按next_offset翻页并核对feishuUserId/username；部分/空目录继续查证，不要求用户提供ID。spec附designer_receipt原响应可自动采用已授权真实用户ID归属路径，或使用已核验DID；多人全部填写，无其他人员才可留空。标二创并按下述当前规则追加英文derivative tag，按实际工具预览/执行及权限合同落库并读回，不能把预览当成功。product_tag依据真实标题/描述/原片提炼1至2词，locale使用规范别名。
-2. 执行 `fireplay-return CODE SPEC`核验包manifest、源/成片哈希、语种、真实质量和异议。本批只交已合格语种时显式 `partial:true`；其余记pending_locales。批次绑定核验后才能追加新就绪语种，沿同一return-N.json复用旧upload/import/verify编号，旧bind留binding_history；新spec仅列未提交语种。unknown或未绑定的旧批次不得换包/覆盖；仅当所有旧包都是按下一步明确暂缓、尚未入库的未知上传，且没有待绑定素材时，允许保留旧操作并追加其他就绪语种。已提交语种不可再上传，暂缓语种继续pending。按[全项交付规则](../../knowledge/rules/fireplay-complete-delivery-v3.md)继续所有pending。`fireplay-status` 显示实际原片及语种覆盖和整单校验门禁。`completion_gate.can_close=true` 时按需求状态流程结案。绑定读回已生成整单检查，涵盖全部原片、语种、成片哈希和素材ID。
+2. 执行 `fireplay-return CODE SPEC`核验包manifest、源/成片哈希、语种、真实质量和异议。本批只交已合格语种时显式 `partial:true`；其余记pending_locales。通常在批次绑定核验后追加新就绪语种，沿同一return-N.json复用旧upload/import/verify编号，旧bind留binding_history。新spec仅列未提交语种。unknown或未绑定的旧批次保留原包及操作。所有旧包的文件上传均已明确暂缓且无待绑定素材时，可追加其他就绪语种。旧包均已核验绑定或处于文件上传已核验、原入库结果未知的状态，且无未知绑定时，可用 `append_pending_locales:true` 追加未提交语种。沿原批次对账未知入库，先推进并累积绑定已核验语种。未知语种留在pending_locales，对账成功后沿原编号完成核验、绑定。按[全项交付规则](../../knowledge/rules/fireplay-complete-delivery-v3.md)继续所有pending。`fireplay-status` 显示实际原片及语种覆盖和整单校验门禁。`completion_gate.can_close=true` 时按需求状态流程结案。绑定读回已生成整单检查，涵盖全部原片、语种、成片哈希和素材ID。
 
    用户另行明确同意使用已核验的平台用户ID时，可在本次attribution填`designer_ids`、`identity_route=verified_user_id`及单独的`identity_authorization_ref`。ID须属于当前需求执行人，展示标题的DID仍按下述真实映射填写。批量入库回执核验后，用默认 `fireplay-dispatch CODE --video N --execute` 合并同一回传批次内已入库、尚未发起归属写入的素材，一次 `material_attribution_update` 写入相同的设计师名单和创作类型。只有一项就绪时继续单项写入。批量回执用 `fireplay-receipt CODE 批次ID FILE --video N` 登记，`response` 放原始写回结果，`verification` 放各素材的真实 `material_detail` 响应数组。身份、归属、名称、共享和标签齐全时复用同一次读回。遇部分成功或结果未知，按 `pending_material_ids` 查对应素材，后续可仅用 `verification` 补登记真实读回。已核验项沿用原回执，未核验项保留待处理状态，整批写入只发一次。
 
    用户明确授权替换一个已核验语种的绑定时，完整且已结算的原片回传可用单包 `partial:true` 和 `repair_revision:{authority:"user",authorization_ref,source_quote,reason,previous_outbox_sha256,replace_material_id}`。归档原回传，仅重开该语种；其他素材和已核验操作原样复用。绑定调用 `requirement_replace_materials` 前核对真实可见的原绑定；读回必须同时确认新版及其余语种仍在、旧版已解绑。保留旧素材库记录。
-3. `fireplay-dispatch CODE --video N`预览，`--execute`只先登记unknown并准备宿主参数，不执行外部调用。多语种优先通过 `--package-index N` 准备各冻结包的文件上传（从1开始），两个及以上语种上传核验后，用 `--batch-import --execute` 登记一次普通平台入库调用；单项或指定账号路由走原入口。以批次 operation.id 用 `fireplay-receipt CODE OPERATION FILE --video N` 登记完整原始批次回执，执行器按照真实 `item_index` 分项核验，失败或缺失项保留unknown，已核验项继续归属及统一绑定。宿主发现当前完整工具合同后恰好执行一次。未知结果先查原平台记录；实际文件上传超时且没有可用资源/素材回执时，按全项交付规则用fireplay-retry-upload登记有界重传，不再逐次请求同意，保留旧unknown；其他未知写入不再dispatch；不自行补无依据的confirmed参数。仅文件上传unknown且尚未入库时，可由 `fireplay.defer_unknown_upload` 登记用户明确不重传的决定或Agent基于真实超时回执的暂缓观察（authority、authorization_ref、source_quote），保留原unknown操作和全部包/编号，仅继续本批其他语种。暂缓语种留在pending_locales；绑定只含已核验语种，不把部分回传报告为全部完成，也不自动恢复或重发暂缓上传。
-4. 本批逐语种upload → import → verify，全部核验后bind。新准备的包按 `config/fireplay-intake.json.default_upload_route` 默认使用 `material_r2_presign_upload`，对正式 MP4 进行二进制 PUT，再登记真实 HTTP 成功、文件 SHA256 及资源回执。已冻结的包沿原上传路线恢复。显式 `upload_route: bytes` 仍使用原 `material_r2_upload_from_bytes`，实际 Base64 参数文件不打印。import 使用普通 MCP 的 `VedioSouce=YouTube` 请求平台自动上传，实际 `shared_dept_id` 与下述英文标签随项填写；组共享不等于全平台 is_public。素材名及标签按下述当前规则生成。
+3. 多语种按[整批回传](#整批回传)派发。`fireplay-dispatch` 加 `--execute` 先登记unknown并准备参数，宿主核对当前工具合同后实际执行一次。用 `fireplay-receipt CODE OPERATION FILE --video N` 按 operation.id 登记回执，批量入库按实际 `item_index` 分项核验。批次部分成功时，失败或缺失项保留unknown并进入待补清单，已核验项继续归属和绑定。补齐后累积绑定并保留前次回执。同一原片的绑定写入须先核对当前在途绑定。未知上传与入库适用[缺项补交](#缺项补交)，未知绑定及其他写入沿原操作对账。不自行补无依据的confirmed参数。仅文件上传unknown且尚未入库时，可由 `fireplay.defer_unknown_upload` 登记用户明确不重传的决定或Agent基于真实超时回执的暂缓观察（authority、authorization_ref、source_quote），保留原unknown操作和全部包/编号，仅继续本批其他语种。暂缓语种留在pending_locales；绑定只含已核验语种，不把部分回传报告为全部完成，也不自动恢复或重发暂缓上传。
+4. 已冻结的包沿原上传路线恢复。单个文件或明确需要单项恢复时用普通派发，可用 `--package-index N` 精确选择冻结包。显式 `upload_route: bytes` 使用 `material_r2_upload_from_bytes`，实际 Base64 参数文件不打印。单条、批量和补入库均通过普通 MCP 素材参数入库，提供实际 `shared_dept_id` 及英文标签，省略 `VedioSouce`。网页路线使用普通素材上传。YouTube 上传由 Fireplay 平台协调。
 5. 普通 MCP 入库有明确逐项成功及真实素材 ID，并且请求已发送正确名称、共享和标签时，执行器复用入库回执。已有完整归属读回时也复用该回执。回执缺失、警告或字段冲突时通过 `material_detail` 补查对应素材，必要时按真实ID修正并重读。绑定使用真实素材ID；在同一需求读回本批素材时同时检查整单覆盖。平台要求选材时展示 selection URL 并等待。绑定后各run写 `external-submission.json` 并引用持久回执。
 
-已取得预签名资源但未捕获 PUT 回执时，先查原资源。若完整 GET 为 HTTP 200，且实际读取字节数和 SHA256 匹配冻结成片，可用 `transfer:{completed:true,http_method:"GET",url,http_status,bytes,sha256}` 登记恢复证据，复用原资源，不重传。
+### 缺项补交
+
+按 `config/fireplay-publication.json.completion` 执行。交付优先于去重。遇 Fireplay 瞬时错误或超时，先按平台反馈短暂退避。用原操作、冻结成片、资源 ID 和需求绑定做一轮有界核对。找到匹配的素材 ID 就沿原回执核验、补绑。已有核验文件而原入库仍未知且确实缺交时，允许承担重复入库风险。每个冻结语种按配置额外单条补入库一次。其他就绪项继续；原响应、批次、既有绑定和补交记录全部保留。
+
+用 `fireplay-receipt` 先保存原始瞬时失败回执。即使命令将其判为失败，仍会保存回执。运行 `fireplay-dispatch CODE --video N --retry-import LOCALE SPEC --execute`。`SPEC.reconciliation` 包含 `original_operation`（原单项 ID）、`resource_id`、`video_sha256`、`checked_at`、`outcome`（`not_found` 或 `inconclusive`）及 `evidence:[{path,sha256}]`（保存的实际资源查询与需求绑定读回）。工具登记后按返回的单项原参数调用 Fireplay，并以新 operation.id 登记回执，再核验归属、标签、共享和绑定。迟到的原批次结果保留在原回执，单独核查出现的重复素材。补交耗尽且仍有缺口时交中控处理。
+
+文件上传实际超时并且无可用资源或素材 ID 时，沿 `fireplay-retry-upload` 有界重传。已取得预签名资源但未捕获 PUT 回执时，先查原资源。若完整 GET 为 HTTP 200，且实际读取字节数和 SHA256 匹配冻结成片，可用 `transfer:{completed:true,http_method:"GET",url,http_status,bytes,sha256}` 登记恢复证据并复用原资源。
 
 自动重传用完后，若核对发现没有可复用资源或入库记录，且用户另行明确授权补传一次，在 `fireplay-retry-upload` 规格中附本次 `authority`（用户原话及新的授权引用）、最后一次超时证据和 `one_time_retry:{code,video_index,locale,video_sha256,attempt}`。只为该冻结成片增加一次尝试，旧超时与绑定记录继续保留。
 
 正常回传以批次为单位复用已发现的 MCP 工具合同，不逐素材重新查工具定义、需求组或成员目录。需要刷新需求时先取真实 summary；若 UUID 和 updatedAt 均与登记一致，可直接以 `{"summary":实际新响应}` 执行 `fireplay CODE --snapshot FILE`，自动复用原 brief 和附件回执，不更改任何原始时间戳；版本变化才重新读取完整视图。`fireplay-status` 的 `return_context` 显示同需求、同内容、同组及同执行人的共享/成员回执是否可复用；可用时下一批 spec 省略对应 receipt，成员目录超过原有效期仍刷新。保留平台实际预览/确认要求和未知写入恢复，不因减少查询而绕过。平台受理后不等待或追踪 YouTube。
 
-制作和回传可以重叠。需求组、执行人和可用命名字段在渲染或审核期间按现有回执准备。当前已通过发布裁定的语种立即组成可交批次，剩余语种继续审核或修复。普通预签名路线按包登记上传操作，按 MCP 实际支持的多项请求取得预签名结果，使用真实返回的地址并行 PUT，保存逐项二进制上传回执。对已确认上传的多个包批量入库，复用同批归属写回及核验结果，最后统一绑定。失败或未知项沿原操作核对，其他就绪项继续推进。同一批中，某项上传或入库结果未知时，默认派发仍可为已入库的多个素材合并写入归属。批量入库可能回显剥离归属后缀后的正式名称，按被冻结的展示名称核对，实际归属和共享仍按原规则验证。
+### 整批回传
 
-需求正文有独立一行明确写「无需传yt」或「无需传YouTube」时，回传登记此备注，并在普通MCP入库请求中使用 `VedioSouce=Other`。其余入库、组共享、标签、归属及绑定核验照常执行。
+按原片汇集本次所有待交语种。审核期间并行准备需求组、执行人和命名字段，待各语种实际成片完成审核及发布裁定后，一次登记整批。其余语种仍在正常制作、审核或可继续的局部修复时，继续推进到整批就绪。确有独立阻塞、平台批量限制或明确交付时限时，记录原因，将当前可交语种合成一个批次先提交，其余后续补交。已发起的历史批次沿原操作恢复。
+
+常规多语种批次使用 `--batch-presign --execute` 一次申请上传地址，各 MP4 按平台反馈和网络容量并行 PUT 并逐项留回执。待整批传输确认或逐项定位传输异常后，对已确认的文件用 `--batch-import --execute` 一次入库，随后复用同批归属写回和核验结果并统一绑定。只有单项待处理时使用普通派发。遇限流或超时先退避、对账，仅恢复缺项，按实际平台反馈调整后续批次。批量入库回显剥离归属后缀时按冻结的展示名称核验。
+
+本地 MCP `localizer_fireplay` 对应操作为 `batch_presign` 和 `batch_import`，实际派发用 `mode: "execute"`。
+
+同一轮有两个以上未派发的预签名包时，用 `fireplay-dispatch CODE --video N --batch-presign --execute` 一次登记并取得整批 MCP 参数及文件映射。下一批不重派已在途或已核验的包。按返回的文件名与字节数匹配预签名项，不按响应顺序猜。签名 PUT 地址只在传输时使用，不写日志；用每包 `upload-N` 登记 `{presign_batch_id, response, transfer}`，`response` 保留该批文件名、大小、公开资源 URL 和资源 ID 等真实字段，先移除临时 PUT 地址。`transfer` 提供 HTTP 状态、实际传输字节数及成片 SHA256；预签名成功不代表文件上传成功。某项超时只核对或恢复原项，仍按[缺项补交](#缺项补交)推进已确认项。
+
+需求正文中原有的 YouTube 备注随需求快照保留。入库与交付以 Fireplay 的素材、共享、归属和需求绑定回执为准。
 

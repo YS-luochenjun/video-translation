@@ -19,7 +19,6 @@
       "upload",
       "import",
       "share_to_requirement_group",
-      "request_youtube_auto_upload",
       "name",
       "language_and_product_tags",
       "bind_requirement"
@@ -43,7 +42,7 @@
       "platform_acceptance"
     ],
     "downstream_owner": "Fireplay",
-    "routing_policy": "config/fireplay-youtube-routing.json: platform_managed",
+    "routing_policy": "config/fireplay-youtube-routing.json: platform_owned",
     "coverage": {
       "mode": "all_sources_all_requested_locales",
       "partial_is_intermediate_only": true,
@@ -60,6 +59,14 @@
       "max_additional_attempts": 2,
       "preserve_unknown_original": true,
       "scope": "Media file uploads only, before any material import; known resource/material IDs are reused"
+    },
+    "unknown_import_retry": {
+      "authority": "user",
+      "authorization_ref": "user-fireplay-delivery-over-upload-deduplication",
+      "source_quote": "完成需求的优先级是大于重复上传的，只是尽量不要重复上传太多次，如果需要重复上传，是完全允许重复上传的。",
+      "max_additional_attempts": 1,
+      "transient_http_statuses": [408, 425, 429, 500, 502, 503, 504, 524],
+      "scope": "One single-item retry for a still-missing frozen locale after bounded reconciliation of a transient Fireplay import failure. Reuse the verified file resource."
     }
   },
   "previous_authorization_ref": "user-fireplay-minor-issues-publication-20261027",

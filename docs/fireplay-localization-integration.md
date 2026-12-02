@@ -6,12 +6,12 @@
 
 按用户最新要求，每个需求使用独立用户聊天，标题为需求编号，管理该需求的全部原视频和全部语种；多个原片用编号-1、编号-2区分文件/run。P0优先只影响冲突资源分配，P1并行继续制作，不等待P0完成。聊天ID、语言run、共享请求预算、需求内容版本和回传outbox均持久登记。未知创建/写入结果不能自动重试。当前支持按实际发布审查可提交的完整译片上传、入库和绑定；不自动改需求状态，不回投放。平台AI独立素材通道、长期队列、原子认领和后台调度仍是后续能力。
 
-用户2026-10-27最新纠正上传流程：使用config/fireplay-youtube-routing.json的platform_managed模式，按固定话术入库、共享需求组、请求YouTube自动上传、打语言/产品tag并绑定。不再以账号/任务组显示作为上传门禁，也不追踪YouTube后续进度。unknown恢复原素材回执，不重复入库；历史异常如实保留。
+Fireplay 负责协调 YouTube 上传。项目通过普通素材上传入库、共享到需求组、核验名称与标签并绑定。结果未知时沿原素材回执核对，保留历史异常。
 
 ## 可复用能力
 
 - 需求界面使用requirement_list读取范围、状态、版本、素材类型、语种、数量和执行权限，再按ID用blind_brief读取当前需求与来源描述。顺着返回游标翻页，不能把一次列表当完整队列。
-- 本地视频≤50MB时，目录中的material_r2_upload_from_bytes支持字节上传，返回publicUrl/resourceId；再material_upload_from_url入库，取得material_id。普通视频与YouTube上传任务分别判断，不把R2成功冒充YouTube任务完成。大文件走平台支持的预签名/网页上传链路。
+- 本地视频按[整批回传](../agent/workflows/fireplay-publication.md#整批回传)走预签名直传。Fireplay 批量返回上传地址，客户端逐文件并行 PUT，再将已核验的 publicUrl/resourceId 批量提交 `material_upload_from_url` 取得素材 ID。
 - 用requirement_bind_materials将真实material_id挂到对应需求；canBindMaterials与canUpdateStatus是不同权限。requirement_update_status使用已查询的合法状态和base_updated_at，防止覆盖别人的更新；完成状态可能触发通知，须在明确的自动回写授权内执行。
 - “需求界面”和“设计订单”是不同对象。order_accept只接pending设计订单，不能套到需求记录上。需求认领/指派需先核对该记录的编辑能力、所属组和并发机制。
 
@@ -19,7 +19,7 @@
 
 1. 用户指定需求编号或组/日期/负责人等实际范围，宿主发现当前工具定义后拉取summary，逐页保存真实回执，排序并逐条读取blind_brief、下载所有原片。来源、语种缺失或冲突时仅该需求转待补信息，其他需求继续。
 2. 身份沿用宿主Fireplay连接器，需求权限按实际读回。设计师按[执行人归属规则](../knowledge/rules/fireplay-designer-attribution-v3.md)查询：除罗晨钧、邹彬外的当前执行人均填写；自行核验真实成员及用户ID/DID并读回二创归属，无其他人员才可留空。不向用户索要内部ID，不扩大素材公开范围。
-3. 当前用户已指定固定提交动作：审核后入库、共享到需求组、开启YouTube自动上传、语言及1至2词产品tag、编号加语言命名，最后绑定需求。配置原文在config/fireplay-intake.json，视频聊天prompt自动携带。素材详情读回验证共享/tag/名称，YouTube后续进度交平台，不额外轮询；入库成功不等于YouTube完成，整项交付须完成全部原片/语种的真实绑定读回。有瑕疵本地输出不等于质量通过；用户已允许有限条件下做到最好的完整正式成品带普通不合格回传，实际发布审查与内部质量分开；普通瑕疵数量不单独阻断，严重损坏或不完整仍阻断。
+3. 审核后入库、共享到需求组、按配置填写名称和英文标签，核验设计师归属并绑定需求。视频聊天从 `config/fireplay-intake.json` 读取固定提交指令。整项交付须完成全部原片和语种的真实绑定读回。有限条件下最好的完整正式成品可以带普通瑕疵回传。严重损坏或不完整仍阻断提交。
 4. KIE同意与来源已持久保存到config/fireplay-intake.json.kie；对用户明确交办的需求，fireplay-start追加独立授权绑定，包含必要媒体传送。工作区automatic_use=true且在现有模型/预算内时直接执行，不逐聊天重复询问。各需求按自己的去重语种建立账本，不合并跨需求额度、不因续作重开，未交办列表项不启动付费制作。
 5. 当前由宿主Agent按用户请求执行；每60分钟应用定时唤醒主控的监控流程已接入，见agent/workflows/fireplay-monitor.md。webhook及独立服务器常驻服务仍属后续能力。P0/P1并行推进受真实资源和服务并发限制，冲突时P0先用，不让P1等全部P0结束。
 

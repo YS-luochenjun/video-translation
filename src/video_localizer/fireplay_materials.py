@@ -157,7 +157,7 @@ def attribution_instruction():
 def publication(record, spec, defaults, sharing):
     policy = defaults.get('publication', {})
     require(policy.get('authority') == 'user' and policy.get('authorization_ref') and
-            policy.get('youtube_auto_upload') is True and policy.get('share_to_requirement_group') is True,
+            policy.get('share_to_requirement_group') is True,
             'Missing the user-approved Fireplay publication policy')
     options = sharing.get('departments', [])
     row = record['snapshot']['row']
@@ -186,16 +186,16 @@ def publication(record, spec, defaults, sharing):
                  (1 <= len(product.strip().split()) <= 2 and
                   len(product.strip()) <= 80 and not re.search(r'https?://|[\n\r]', product))),
                 'Product tag must be one- or two-word English tag when available')
-    library_only_note = next(
-        (line.strip() for line in (record['snapshot']['brief'].get('description') or '').splitlines()
-         if re.fullmatch(r'无需\s*传\s*(?:yt|youtube)[。.!！]?', line.strip(), re.IGNORECASE)),
-        None,
-    )
     return {'policy': policy, 'shared_dept_id': candidates[0]['deptId'], 'dept_name': candidates[0]['deptName'],
             'product_tag': product.strip(), 'sharing_receipt_sha256': object_hash(sharing),
-            'youtube_status': 'not_requested' if library_only_note else 'requested_not_verified',
-            **({'library_only_note': library_only_note} if library_only_note else {}),
             'instruction': defaults.get('submission_instruction', '')}
+
+
+def publication_identity(value):
+    policy = {key: setting for key, setting in value.get('policy', {}).items() if key != 'youtube_auto_upload'}
+    return {**{key: setting for key, setting in value.items()
+               if key not in {'policy', 'instruction', 'youtube_status', 'library_only_note'}},
+            'policy': policy}
 
 
 def attribution(record, spec, defaults):

@@ -4,8 +4,30 @@ import re
 
 from . import budgets, model_tasks
 from .captions import normalized
-from .common import file_hash, guarded, inside, object_hash, read_json, require, write_json
+from .common import WorkflowError, file_hash, guarded, inside, object_hash, read_json, require, write_json
 from .model_routing import policy, require_remote_task
+
+
+def fallback_voice_coverage(run, locale, speech_ids, voices):
+    language = model_tasks.tts_language_code(locale)
+    routes = policy(run.parent.parent)['tts_recovery']['fallbacks']
+    return [{'model': route['model'],
+             'missing_speech_ids': [speech_id for speech_id in speech_ids
+                                    if speech_id not in (voices or {}).get(route['model'], {})]}
+            for route in routes if language in route['language_codes'].split()]
+
+
+def validate_fallback_voices(run, model, speech_ids, voices):
+    locale = read_json(run / 'inputs/request.json')['target_language']
+    supported = {route['model'] for route in fallback_voice_coverage(run, locale, speech_ids, None)}
+    require(model in model_tasks.GEMINI_TTS_MODELS and isinstance(voices, dict)
+            and bool(voices) and set(voices) <= supported,
+            'Automatic TTS fallback needs a Gemini packet and voices for configured target-language backups')
+    for assignments in voices.values():
+        require(isinstance(assignments, dict) and bool(assignments) and set(assignments) <= set(speech_ids)
+                and all(isinstance(voice, str) and re.fullmatch(r'[A-Za-z0-9]{20}', voice)
+                        for voice in assignments.values()),
+                'Assign a verified backup voice ID to each selected speech ID')
 
 
 def _explicit_rejection(recovery, job):
@@ -32,6 +54,147 @@ def tts_recovery_model(root, job, *, locale=None):
     language = model_tasks.tts_language_code(locale)
     return next((route['model'] for route in routes[start:]
                  if language in route['language_codes'].split()), None)
+
+
+def _journal_packet_hash(job, packet):
+    return object_hash({'packet': packet, 'retry_of': job['retry_of']} if job.get('retry_of') else packet)
+
+
+def recorded_fallback_hint(run, job):
+    if job.get('state') not in ('fail', 'failed') or job.get('model') not in model_tasks.TTS_MODELS or not job.get('packet'):
+        return None
+    path = inside(run, job['packet'])
+    if not path.is_file():
+        return None
+    data = read_json(path)
+    original = inside(run, data.get('tts_fallback_source_packet', job['packet']))
+    if original.is_file() and read_json(original).get('fallback_voices'):
+        return model_tasks._tts_fallback_hint(run, data, job)
+    return None
+
+
+def _chain_jobs(run, original, primary, jobs):
+    matches = []
+    speeches = {item['id']: item['target_text']
+                for item in read_json(run / 'analysis/inventory.json')['speech_segments']}
+    for job in sorted(jobs, key=lambda item: item.get('created_at', ''), reverse=True):
+        model = job.get('model')
+        if (model not in model_tasks.TTS_MODELS or job.get('source_sha256') != primary['source_sha256']
+                or not job.get('packet')):
+            continue
+        path = inside(run, job['packet'])
+        if not path.is_file():
+            continue
+        data = read_json(path)
+        ids = data.get('speech_ids', [])
+        if (data.get('payload', {}).get('model') != model or not ids or not set(ids) <= set(primary['speech_ids'])
+                or _journal_packet_hash(job, data) != job.get('packet_sha256')):
+            continue
+        if job['packet'] != original:
+            voices = primary['fallback_voices'].get(model, {})
+            if (model not in (model_tasks.ELEVENLABS_V2, model_tasks.ELEVENLABS_V3)
+                    or data.get('tts_fallback_source_packet') != original or not set(ids) <= voices.keys()
+                    or not set(ids) <= speeches.keys()):
+                continue
+            inputs = data['payload']['input']
+            if model == model_tasks.ELEVENLABS_V3:
+                turns = inputs.get('dialogue', [])
+                if [normalized(turn['text']) for turn in turns] != [normalized(speeches[key]) for key in ids]:
+                    continue
+                actual = [turn.get('voice') for turn in turns]
+            else:
+                actual = [inputs.get('voice')] * len(ids)
+            if actual != [voices[key] for key in ids]:
+                continue
+        try:
+            model_tasks.packet(run, job['packet'])
+        except WorkflowError:
+            continue
+        matches.append((job, ids))
+    return matches
+
+
+def _take(run, speech_id, job, ids, *, reused):
+    state, result = job['state'], job.get('result')
+    if state == 'success' and (not result or not inside(run, result).is_file()
+                               or file_hash(inside(run, result)) != job.get('result_sha256')):
+        state, result = 'needs_result_recovery', None
+    return {'speech_id': speech_id, 'speech_ids': ids, 'model': job['model'], 'job': job['id'],
+            'state': state, 'task_id': job.get('task_id'), 'result': result,
+            'error': job.get('error'), 'reused': reused}
+
+
+@guarded
+def advance_tts_fallback(run, receipt, client=None):
+    """Advance only a production packet with preselected backup voices."""
+    if receipt.get('state') not in ('fail', 'failed'):
+        return receipt
+    failed_id = receipt.get('id') or receipt.get('job')
+    require(isinstance(failed_id, str) and re.fullmatch(r'[a-f0-9]{64}', failed_id),
+            'Automatic TTS fallback needs a recorded failure job ID')
+    failure = read_json(inside(run, f'jobs/{failed_id}.json'))
+    if failure.get('model') not in model_tasks.TTS_MODELS or not failure.get('packet'):
+        return receipt
+    failed_packet = read_json(inside(run, failure['packet']))
+    original = failed_packet.get('tts_fallback_source_packet', failure['packet'])
+    original_packet = read_json(inside(run, original))
+    if 'fallback_voices' not in original_packet:
+        return receipt
+    locale = read_json(run / 'inputs/request.json')['target_language']
+    if not tts_recovery_model(run.parent.parent, failure, locale=locale):
+        return receipt
+    current = model_tasks.packet(run, original)
+    require(failure.get('id') == failed_id and failed_packet['payload']['model'] == failure['model']
+            and failed_packet['source_sha256'] == current['source_sha256'] == failure.get('source_sha256')
+            and _journal_packet_hash(failure, failed_packet) == failure.get('packet_sha256'),
+            'Automatic TTS fallback needs the original journal-bound failure packet')
+    jobs = [read_json(path) for path in sorted((run / 'jobs').glob('*.json'))]
+    chain = _chain_jobs(run, original, current, jobs)
+    require(any(job['id'] == failed_id for job, _ in chain),
+            'Automatic TTS fallback needs a failure in the frozen voice plan')
+    takes = []
+    new_paid_submission = False
+    for speech_id in failed_packet['speech_ids']:
+        matching = [(job, ids) for job, ids in chain if speech_id in ids]
+        active = [_take(run, speech_id, job, ids, reused=True) for job, ids in matching
+                  if job.get('task_id') and job['state'] in
+                  ('submitted', 'waiting', 'queuing', 'generating', 'success')]
+        existing = min(active, key=lambda take: take['state'] != 'success', default=None)
+        if existing:
+            takes.append(existing)
+            continue
+        current_failure = failure
+        while next_model := tts_recovery_model(run.parent.parent, current_failure, locale=locale):
+            voice = current['fallback_voices'].get(next_model, {}).get(speech_id)
+            if not voice:
+                takes.append({'speech_id': speech_id, 'model': next_model, 'state': 'needs_backup_voice'})
+                break
+            try:
+                saved, ids = next(((job, ids) for job, ids in matching if job['model'] == next_model),
+                                  (None, [speech_id]))
+                reused = saved is not None
+                if saved is None:
+                    prepared = prepare_tts_fallback(run, original, current_failure['id'],
+                                                   speech_ids=[speech_id], elevenlabs_voices=[f'{speech_id}={voice}'])
+                    packet = prepared['packets'][0]
+                    journal = inside(run, f"jobs/{packet['job']}.json")
+                    try:
+                        model_tasks.submit(run, packet['packet'], client=client)
+                    except model_tasks.ApiError:
+                        if not journal.is_file():
+                            raise
+                    saved = read_json(journal)
+                    new_paid_submission |= bool(saved.get('task_id') or saved['state'] in ('ambiguous', 'submitting'))
+            except (WorkflowError, OSError) as error:
+                takes.append({'speech_id': speech_id, 'model': next_model,
+                              'state': 'blocked', 'reason': str(error)})
+                break
+            if tts_recovery_model(run.parent.parent, saved, locale=locale):
+                current_failure = saved
+                continue
+            takes.append(_take(run, speech_id, saved, ids, reused=reused))
+            break
+    return {**receipt, 'automatic_tts_fallback': takes, 'new_paid_submission': new_paid_submission}
 
 
 @guarded
@@ -65,7 +228,7 @@ def prepare_tts_fallback(run, relative, failed_job_id, *, failed_run=None, speec
         rejected_payload = rejected_packet['payload']
         reservation = budget.get('reservations', {}).get(failed_job_id, {})
         dispatch = reservation.get('dispatch') or {}
-        require(object_hash(rejected_packet) == failure.get('packet_sha256')
+        require(_journal_packet_hash(failure, rejected_packet) == failure.get('packet_sha256')
                 and set(ids) <= set(rejected_packet.get('speech_ids', []))
                 and rejected_payload.get('model') == failure['model']
                 and reservation.get('run') == run.name and reservation.get('job') == failed_job_id

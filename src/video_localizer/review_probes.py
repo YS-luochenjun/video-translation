@@ -9,11 +9,13 @@ from tempfile import TemporaryDirectory
 from .common import WorkflowError, file_hash, inside, lock, object_hash, read_json, require, write_json
 
 MAX_PAIRS = 12
-VERSION = 1
+VERSION = 2
+SOURCE_INDEX_VERSION = 1
 
 
-def select_times(inventory, last_pts):
-    require(last_pts >= 0, 'Whole-scene evidence needs a decoded timeline')
+def select_times(inventory, target_times):
+    require(target_times and target_times[-1] >= 0, 'Whole-scene evidence needs a decoded timeline')
+    last_pts = target_times[-1]
     choices = []
     def add(timestamp, reason):
         value = round(max(0, min(last_pts, timestamp)), 6)
@@ -25,6 +27,20 @@ def select_times(inventory, last_pts):
     add(0, 'opening')
     add(last_pts, 'ending / CTA / matching publisher identity')
     items = inventory.get('text_instances', [])
+    moving_text = [item for item in items if item.get('text_role') != 'preserve'
+                   and (item.get('text_role') in {'title', 'cta'} or item.get('trajectory'))]
+    moving_text.sort(key=lambda item: (item.get('text_role') not in {'title', 'cta'},
+                                       -item['start'], item['id']))
+    entry_groups = {}
+    for item in moving_text:
+        if 0 < item['start'] < last_pts:
+            center = _nearest(target_times, item['start'])
+            entry_groups.setdefault(center, []).append(item['id'])
+    for priority, (center, instance_ids) in enumerate(list(entry_groups.items())[:2]):
+        reason = 'consecutive text entry frames around ' + ', '.join(instance_ids)
+        following_frames = 2 if priority == 0 else 1
+        for index in range(max(0, center - 2), min(len(target_times), center + following_frames + 1)):
+            add(target_times[index], reason)
     # High-risk instances before uniform coverage. Sampling is deliberately bounded;
     # the manifest reports omitted probes instead of pretending exhaustive review.
     ranked = sorted(items, key=lambda i: (not bool(i.get('protected_regions') or i.get('trajectory')
@@ -80,7 +96,7 @@ def _source_index(run, digest, decoder, region):
         except (OSError, ValueError, KeyError, TypeError):
             return None
         scope = {'kind': 'fireplay', 'requirement_id': requirement}
-    key = object_hash({'version': VERSION, 'scope': scope, 'source': digest,
+    key = object_hash({'version': SOURCE_INDEX_VERSION, 'scope': scope, 'source': digest,
                        'decoder': decoder, 'region': region})
     return root / 'state/visual-decode-cache/whole-scene-source' / f'{key}.json'
 
@@ -193,7 +209,7 @@ def generate(run, candidate):
         previous = _previous_frames(run, decoder, {binding['source_sha256'], binding['video_sha256']})
         source_times, source_meta = _clock(original, clocks)
         target_times, target_meta = _clock(target, clocks)
-        selected, omitted = select_times(inventory, source_times[-1])
+        selected, omitted = select_times(inventory, target_times)
         pairs = [{**row, 'source_frame': _nearest(source_times, row['time']),
                   'target_frame': _nearest(target_times, row['time'])} for row in selected]
         source_numbers = [row['source_frame'] for row in pairs]

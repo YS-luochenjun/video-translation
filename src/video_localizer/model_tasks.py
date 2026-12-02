@@ -156,6 +156,9 @@ def packet(run, relative):
         require(normalized(actual_text) == normalized(''.join(speeches[key]['target_text'] for key in ids)),
                 'TTS copy differs from final speech script')
         validate_spoken_copy(inventory, [speeches[key] for key in ids])
+        if 'fallback_voices' in data:
+            from .tts_recovery import validate_fallback_voices
+            validate_fallback_voices(run, model, ids, data['fallback_voices'])
     for name, asset in data.get('assets', {}).items():
         path = inside(run, asset['path'])
         require(path.is_file() and file_hash(path) == asset['sha256'], 'Audio task asset missing or changed')
@@ -229,30 +232,42 @@ def _tts_fallback_hint(run, data, job):
 
 @guarded
 def submit(run, relative, client=None, retry_failed=False, retry_upload=False):
+    from . import fireplay_recovery
     from .workflow import execution_limits, reserved_credits
     data = packet(run, relative)
     require(not (retry_failed and retry_upload), 'Choose a provider retry or a pre-dispatch upload recovery')
     digest = object_hash(data)
     original = digest
     retry_attempt = 0
+    recovery_decision = None
     if retry_failed:
         # Follow the recorded chain instead of repeatedly returning a failed
         # first retry. Active/ambiguous attempts are reused, never duplicated.
         retry_limits = execution_limits(run)
         max_retries = min(4, retry_limits.get('max_provider_task_retries', retry_limits.get('max_revision_rounds', 2)))
-        for retry_attempt in range(1, max_retries + 1):
+        grants = {grant['job_id']: grant for grant in fireplay_recovery.grants(run, 'provider_retry')
+                  if grant.get('job_id')}
+        for retry_attempt in range(1, max_retries + len(grants) + 1):
             failed = read_json(run / 'jobs' / (original + '.json'))
-            require((failed.get('state') in ('fail', 'failed') and failed.get('task_id')
-                     and failed.get('credits_consumed') == 0
-                     and str(failed.get('provider_code') or '') in ('', '500', '502', '503', '504', '524'))
-                    or _authorized_rate_limit_retry(run, failed),
-                    'Retry requires a known terminal zero-cost provider failure')
             digest = object_hash({'packet': data, 'retry_of': original})
             previous_retry = run / 'jobs' / (digest + '.json')
-            if not previous_retry.exists():
+            saved = read_json(previous_retry) if previous_retry.exists() else None
+            if (saved and saved.get('id') == digest and saved.get('retry_of') == original
+                    and fireplay_recovery.provider_retry(grants, saved)):
+                original = digest
+                continue
+            recovery_decision = fireplay_recovery.provider_retry(grants, failed)
+            require(recovery_decision or (retry_attempt <= max_retries and not failed.get('coordinator_recovery') and (
+                    (failed.get('state') in ('fail', 'failed') and failed.get('task_id')
+                     and failed.get('credits_consumed') == 0
+                     and str(failed.get('provider_code') or '') in ('', '500', '502', '503', '504', '524'))
+                    or _authorized_rate_limit_retry(run, failed))),
+                    'Retry requires a known terminal zero-cost provider failure or a scoped coordinator decision')
+            if saved is None:
                 break
-            saved = read_json(previous_retry)
-            if saved.get('state') not in ('fail', 'failed') or (not saved.get('task_id') and not _authorized_rate_limit_retry(run, saved)):
+            if (not fireplay_recovery.provider_retry(grants, saved) and
+                    (saved.get('state') not in ('fail', 'failed') or
+                     (not saved.get('task_id') and not _authorized_rate_limit_retry(run, saved)))):
                 break
             original = digest
         else:
@@ -299,10 +314,14 @@ def submit(run, relative, client=None, retry_failed=False, retry_upload=False):
         if retry_failed:
             job['retry_of'] = original
             job['retry_attempt'] = retry_attempt
-            job['retry_reason'] = ('Explicit user-authorized identical-packet retry after provider 429 rejection; '
-                                   'prior billing reservation retained'
-                                   if _authorized_rate_limit_retry(run, failed) else
-                                   'Explicit identical-packet retry after known zero-cost terminal provider failure')
+            if recovery_decision:
+                job['retry_reason'] = recovery_decision['reason']
+                job['coordinator_recovery'] = recovery_decision
+            else:
+                job['retry_reason'] = ('Explicit user-authorized identical-packet retry after provider 429 rejection; '
+                                       'prior billing reservation retained'
+                                       if _authorized_rate_limit_retry(run, failed) else
+                                       'Explicit identical-packet retry after known zero-cost terminal provider failure')
         observed_job(path, job)
         try:
             job['credits_before'] = client.credits()

@@ -297,10 +297,6 @@ def main(argv=None):
     command.add_argument('--spec', help='Workspace path to the actual connector receipts or review')
     command.add_argument('--profile', choices=['quick', 'full'], default='full',
                          help='Search with the fast default production route or include exact YouTube link reverse lookup')
-    command = commands.add_parser('fireplay-youtube-route', help='Bind an observed explicit YouTube account selection to the exact next video import')
-    command.add_argument('code')
-    command.add_argument('spec')
-    command.add_argument('--video', type=int, default=1)
     command = commands.add_parser('fireplay', help='Read/register an exact Fireplay requirement through the authenticated host connector')
     command.add_argument('code')
     command.add_argument('--snapshot')
@@ -319,7 +315,10 @@ def main(argv=None):
         if action == 'dispatch':
             selection = command.add_mutually_exclusive_group()
             selection.add_argument('--package-index', type=int, help='Prepare or resume one frozen package without dispatching the whole batch binding')
+            selection.add_argument('--batch-presign', action='store_true', help='Journal one presign request for ready frozen packages')
             selection.add_argument('--batch-import', action='store_true', help='Journal one multi-item import for all ready uploaded packages')
+            selection.add_argument('--retry-import', nargs=2, metavar=('LOCALE', 'SPEC'),
+                                   help='Retry one unresolved material import using the verified file resource')
         if action in ('source', 'chat'):
             command.add_argument('--receipt')
         if action == 'chat':
@@ -401,6 +400,7 @@ def main(argv=None):
     command.add_argument('--voice', required=True)
     command.add_argument('--estimate', required=True, type=float)
     command.add_argument('--speech-ids', nargs='+')
+    command.add_argument('--fallback-voices', help='Run-relative JSON mapping backup models and speech IDs to verified voice IDs')
     command = commands.add_parser('local-tts', help='Reuse existing hash-bound local narration takes; new speech uses tts-packet')
     command.add_argument('run')
     command.add_argument('spec')
@@ -525,6 +525,8 @@ def main(argv=None):
             command.add_argument("jobs", nargs="+", metavar="JOB",
                                  help="Recorded job IDs; multiple IDs check once each without waiting")
             command.add_argument("--wait", type=int, default=0, choices=range(46), metavar="0..45")
+            command.add_argument("--read-only", action="store_true",
+                                 help="Query tasks without starting preplanned TTS fallbacks")
     command = commands.add_parser("knowledge")
     command.add_argument("--target", default="zh-CN")
     command = commands.add_parser("demo", help="Generate a known synthetic English advertisement fixture")
@@ -607,9 +609,6 @@ def main(argv=None):
             elif name == 'fireplay-transition':
                 from .fireplay_status_transition import transition
                 result = transition(args.code, args.action, args.spec, args.execute, ROOT, retry=args.retry)
-            elif name == 'fireplay-youtube-route':
-                from .fireplay_youtube import record_route
-                result = record_route(args.code, args.spec, args.video, ROOT)
             elif name == 'fireplay-pull':
                 result = fireplay.pull(args.spec, ROOT)
             elif name == 'fireplay':
@@ -624,8 +623,14 @@ def main(argv=None):
             elif name == 'fireplay-return':
                 result = fireplay.prepare_return(args.code, args.spec, ROOT)
             elif name == 'fireplay-dispatch':
-                if args.batch_import:
+                if args.batch_presign:
+                    result = fireplay.dispatch_presign_batch(args.code, args.execute, ROOT, args.video)
+                elif args.batch_import:
                     result = fireplay.dispatch_import_batch(args.code, args.execute, ROOT, args.video)
+                elif args.retry_import:
+                    from .fireplay_retry import retry_import
+                    locale, spec = args.retry_import
+                    result = retry_import(args.code, locale, spec, args.execute, ROOT, args.video)
                 else:
                     result = fireplay.dispatch(args.code, args.execute, ROOT, args.video, args.package_index)
             elif name == 'fireplay-retry-upload':
@@ -825,7 +830,8 @@ def main(argv=None):
                 result = report([run])
             elif name == 'tts-packet':
                 from .production import tts_packet
-                result = tts_packet(run, args.voice, args.estimate, args.speech_ids)
+                voices = read_json(inside(run, args.fallback_voices)) if args.fallback_voices else None
+                result = tts_packet(run, args.voice, args.estimate, args.speech_ids, voices)
             elif name == 'fast-register':
                 from .fast_delivery import register
                 result = register(run, args.recipe)
@@ -857,6 +863,9 @@ def main(argv=None):
                 from . import model_tasks
                 result = model_tasks.submit(run, args.packet, retry_failed=args.retry_failed,
                                             retry_upload=args.retry_upload) if args.execute else model_tasks.packet(run, args.packet)
+                if args.execute and result.get('tts_fallback') and not (args.retry_failed or args.retry_upload):
+                    from .tts_recovery import advance_tts_fallback
+                    result = advance_tts_fallback(run, result)
             elif name == "tts-fallback":
                 from .tts_recovery import prepare_tts_fallback
                 failed_run = inside(run.parent, args.failed_run) if args.failed_run else None
@@ -902,10 +911,10 @@ def main(argv=None):
                 result = workflow.submit(run, args.segment, retry_failed=args.retry_failed) if name == "submit" and args.execute else workflow.prepare_packet(run, args.segment)
             elif name == "poll":
                 if len(args.jobs) == 1:
-                    result = workflow.poll(run, args.jobs[0], args.wait)
+                    result = workflow.poll(run, args.jobs[0], args.wait, auto_tts_fallback=not args.read_only)
                 else:
                     require(args.wait == 0, 'Batch polling requires --wait 0')
-                    result = workflow.poll_batch(run, args.jobs)
+                    result = workflow.poll_batch(run, args.jobs, auto_tts_fallback=not args.read_only)
             elif name == "render":
                 result = workflow.render(run)
             elif name == "capture":
@@ -953,7 +962,9 @@ def main(argv=None):
                 result = blind.freeze(run, args.candidates) if args.action == "freeze" else blind.verify(run) if args.action == "verify" else blind.reveal(run)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         if name in ('model-task', 'audio-task') and result.get('tts_fallback'):
-            return 2
+            takes = result.get('automatic_tts_fallback', [])
+            return 0 if takes and all(take['state'] in ('submitted', 'waiting', 'queuing', 'generating', 'success')
+                                     for take in takes) else 2
         if name in ('production', 'batch-run') and result.get('state') in ('needs_inventory', 'needs_review', 'needs_attention'):
             return 2
         return 2 if name in ("quality", "caption-check") and result["decision"] not in ("pass", "not_applicable") else 0

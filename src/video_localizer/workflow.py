@@ -680,7 +680,8 @@ def build_plan(run, experiment=None):
     plan_id = object_hash(plan)[:16]
     settings = read_json(ROOT / "config/workspace.json")
     plan["id"] = plan_id
-    _check_revision_budget(run, plan, inventory, settings["max_revision_rounds"])
+    from .fireplay_recovery import revision_rounds
+    _check_revision_budget(run, plan, inventory, revision_rounds(run, settings["max_revision_rounds"]))
     directory = run / "plans" / plan_id
     directory.mkdir(parents=True, exist_ok=True)
     write_json(directory / "plan.json", plan)
@@ -966,27 +967,46 @@ def _validate_poll_id(job_id):
     require(len(job_id) == 64 and all(c in "0123456789abcdef" for c in job_id), "Invalid job id")
 
 
+def _production_poll(run, job_id, wait_seconds, client, pending_only=False):
+    from .tts_recovery import advance_tts_fallback, recorded_fallback_hint
+    job = read_json(inside(run, f'jobs/{job_id}.json'))
+    hint = recorded_fallback_hint(run, job)
+    if hint:
+        receipt = {key: job.get(key) for key in ('id', 'state', 'task_id', 'credits_consumed',
+                                                 'provider_code', 'provider_error', 'error')}
+        return advance_tts_fallback(run, {**receipt, 'tts_fallback': hint}, client)
+    client = client or KieClient()
+    receipt = _poll_job(run, job_id, wait_seconds, client, pending_only=pending_only)
+    return advance_tts_fallback(run, receipt, client) if receipt.get('tts_fallback') else receipt
+
+
 @guarded
-def poll(run, job_id, wait_seconds=0, client=None):
+def poll(run, job_id, wait_seconds=0, client=None, *, auto_tts_fallback=False):
     _validate_poll_id(job_id)
     require_number(wait_seconds, "wait_seconds", maximum=45)
+    if auto_tts_fallback:
+        return _production_poll(run, job_id, wait_seconds, client)
     return _poll_job(run, job_id, wait_seconds, client or KieClient())
 
 
 @guarded
-def poll_batch(run, job_ids, client=None, *, pending_only=False):
+def poll_batch(run, job_ids, client=None, *, pending_only=False, auto_tts_fallback=False):
     require(1 <= len(job_ids) <= POLL_BATCH_LIMIT, f'Provide 1 to {POLL_BATCH_LIMIT} recorded jobs')
     for job_id in job_ids:
         _validate_poll_id(job_id)
     results = []
     for job_id in dict.fromkeys(job_ids):
         try:
-            if client is None:
-                client = KieClient()
-            results.append(_poll_job(run, job_id, 0, client, pending_only=pending_only))
+            if auto_tts_fallback:
+                receipt = _production_poll(run, job_id, 0, client, pending_only=pending_only)
+            else:
+                if client is None:
+                    client = KieClient()
+                receipt = _poll_job(run, job_id, 0, client, pending_only=pending_only)
+            results.append(receipt)
         except (WorkflowError, OSError, KeyError, ValueError) as exc:
             results.append({'id': job_id, 'state': 'poll_error', 'error': str(exc)})
-    return {'jobs': results, 'new_paid_submission': False}
+    return {'jobs': results, 'new_paid_submission': any(result.get('new_paid_submission') for result in results)}
 
 
 def _poll_job(run, job_id, wait_seconds, client, *, pending_only=False):

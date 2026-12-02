@@ -1,8 +1,8 @@
-"""A timeout may retry file transport, without losing old uncertainty or re-importing."""
+"""Check bounded file and material recovery with preserved original attempts."""
 import unittest
 import test_fireplay as fixtures
 from video_localizer import fireplay, fireplay_retry
-from video_localizer.common import WorkflowError, read_json, write_json
+from video_localizer.common import WorkflowError, file_hash, read_json, utc_now, write_json
 
 
 class UploadRetryTests(unittest.TestCase):
@@ -103,3 +103,91 @@ class UploadRetryTests(unittest.TestCase):
         write_json(self.root / spec['timeout_evidence'], {'state': 'still uploading'})
         with self.assertRaisesRegex(WorkflowError, 'actual timeout observation'):
             fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+
+
+class ImportRetryTests(unittest.TestCase):
+    setUp = fixtures.FireplayTests.setUp
+    register = fixtures.FireplayTests.register
+    record = fixtures.FireplayTests.record
+    save = fixtures.FireplayTests.save
+    downloaded = fixtures.FireplayTests.downloaded
+    returned_setup = fixtures.FireplayTests.returned_setup
+
+    def prepare_batch(self):
+        self.returned_setup()
+        self.box = self.root / 'state/fireplay' / fixtures.CODE / 'return-1.json'
+        config = self.root / 'config/fireplay-publication.json'
+        policy = read_json(config) if config.exists() else {}
+        policy.setdefault('completion', {})['unknown_import_retry'] = {
+            'authority': 'user', 'authorization_ref': 'test-recovery', 'source_quote': 'Test fixture',
+            'max_additional_attempts': 1, 'transient_http_statuses': [502],
+        }
+        write_json(config, policy)
+        for number, resource in ((1, fixtures.RESOURCE), (2, fixtures.THREAD)):
+            fireplay.dispatch(fixtures.CODE, True, self.root, package_index=number)
+            fireplay.receipt(fixtures.CODE, f'upload-{number}', {'response': {
+                'publicUrl': f'https://example.com/video-{number}.mp4', 'resourceId': resource}}, self.root)
+        self.batch = fireplay.dispatch_import_batch(fixtures.CODE, True, self.root)['operation']
+        evidence_path = self.root / 'work/import-reconciliation.json'
+        write_json(evidence_path, {'fixture': 'No matching material found for the exact resource'})
+        self.spec = {'reconciliation': {
+            'original_operation': 'import-1', 'resource_id': fixtures.RESOURCE,
+            'video_sha256': read_json(self.box)['packages'][0]['sha256'],
+            'checked_at': utc_now(), 'outcome': 'inconclusive',
+            'evidence': [{'path': str(evidence_path.relative_to(self.root)), 'sha256': file_hash(evidence_path)}],
+        }}
+
+    def test_gateway_failure_allows_only_one_single_item_recovery(self):
+        self.prepare_batch()
+        self.assertEqual(set(self.batch['arguments']), {'items'})
+        with self.assertRaisesRegex(WorkflowError, 'Failed batch receipt'):
+            fireplay.receipt(fixtures.CODE, self.batch['id'], {'response': {
+                'success': False, 'error': 'HTTP 502 Bad Gateway', 'status': 502}}, self.root)
+        original = read_json(self.box)
+        original['operations']['import-1']['arguments']['VedioSouce'] = 'YouTube'
+        write_json(self.box, original)
+        preview = fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, root=self.root)
+        self.assertEqual(preview['state'], 'preview')
+        self.assertEqual(original, read_json(self.box))
+        dispatch = fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, True, self.root)
+        operation = dispatch['operation']
+        saved = read_json(self.box)
+        self.assertEqual(operation['id'], 'import-1-retry-2')
+        self.assertEqual(operation['arguments'], {'items': original['operations']['import-1']['arguments']['items']})
+        self.assertEqual(saved['operations']['import-2'], original['operations']['import-2'])
+        self.assertEqual(saved['import_attempts']['import-1'][0]['previous_operation'],
+                         original['operations']['import-1'])
+        with self.assertRaisesRegex(WorkflowError, 'retry limit'):
+            fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, True, self.root)
+        self.assertEqual(fireplay.dispatch_import_batch(fixtures.CODE, True, self.root)['state'],
+                         'insufficient_ready_imports')
+
+        original_item_receipt = {'response': {'material_id': fixtures.THREAD}}
+        archived = fireplay.receipt(fixtures.CODE, 'import-1', original_item_receipt, self.root)
+        self.assertEqual(archived['state'], 'superseded_receipt')
+        self.assertEqual(read_json(self.root / archived['receipt']), original_item_receipt)
+        old_rows = [{'item_index': slot, 'success': True, 'material_imported': True, 'material_id': material}
+                    for slot, material in enumerate((fixtures.THREAD, fixtures.RID))]
+        late = fireplay.receipt(fixtures.CODE, self.batch['id'], {'response': {'results': old_rows}}, self.root)
+        self.assertEqual(late['verified'], ['import-2'])
+        self.assertEqual(read_json(self.box)['operations']['import-1']['state'], 'unknown')
+        fireplay.receipt(fixtures.CODE, operation['id'], {'response': {'results': [
+            {'success': True, 'material_imported': True, 'material_id': fixtures.MID}]}}, self.root)
+        binding = fireplay.dispatch(fixtures.CODE, True, self.root)['operation']
+        self.assertEqual(binding['id'], 'bind')
+        self.assertEqual(set(binding['arguments']['items'][0]['material_ids']), {fixtures.MID, fixtures.RID})
+
+    def test_live_unknown_or_known_material_does_not_enable_a_retry(self):
+        self.prepare_batch()
+        with self.assertRaisesRegex(WorkflowError, 'original transient Fireplay response'):
+            fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, root=self.root)
+        rows = [{'item_index': 0, 'success': False, 'status': 502}]
+        fireplay.receipt(fixtures.CODE, self.batch['id'], {'response': {'results': rows}}, self.root)
+        self.spec['reconciliation']['material_id'] = fixtures.MID
+        with self.assertRaisesRegex(WorkflowError, 'reuse any matching material'):
+            fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, root=self.root)
+        rows[0]['material_id'] = fixtures.MID
+        self.spec['reconciliation'].pop('material_id')
+        fireplay.receipt(fixtures.CODE, self.batch['id'], {'response': {'results': rows}}, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'known Fireplay material'):
+            fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, root=self.root)
