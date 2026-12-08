@@ -50,6 +50,22 @@ class MonitorTests(unittest.TestCase):
         return {'snapshot': self.snap, 'decision': {'is_translation': yes,
                  'reason': 'Observed actual fixture title and declared locales', 'evidence': ['brief.title', 'brief.locales']}}
 
+    def test_user_confirmed_rd_alias_preserves_platform_identity(self):
+        from video_localizer import fireplay
+        code = 'RD-20261207-001'
+        platform_code, requirement_id = fireplay.REQUIREMENT_CODE_ALIASES[code]
+        for view in ('summary', 'brief'):
+            self.snap[view]['items'][0].update(code=platform_code, id=requirement_id)
+        monitor.scan(self.pages(), self.root)
+        self.assertEqual(monitor.assess(code, self.decision(), self.root)['state'], 'admitted')
+        record = read_json(self.root / 'state/fireplay' / code / 'request.json')
+        self.assertEqual(record['requirement_id'], requirement_id)
+        self.assertEqual(record['snapshot']['row']['platform_code'], platform_code)
+        self.assertEqual(record['snapshot']['raw']['summary']['items'][0]['code'], platform_code)
+        self.assertEqual(fireplay.lookup_packet(code)['host_actions'][0]['arguments']['keyword'], platform_code)
+        with self.assertRaisesRegex(WorkflowError, 'alias UUID mismatch'):
+            fireplay.local_requirement_row({'code': platform_code, 'id': RID})
+
     def test_assess_resolves_previously_missing_sources_with_exact_attachment_readback(self):
         self.snap['brief']['items'][0].update(description=None, locales=['en'])
         monitor.scan(self.pages(), self.root)
@@ -99,7 +115,9 @@ class MonitorTests(unittest.TestCase):
         manifest = self.root / self.config['completion_watch']['manifest']
         write_json(manifest, {'status': 'ACTIVE', 'requirements': [
             {'code': CODE, 'requirement_id': RID, 'threadId': THREAD}]})
-        self.assertIn(CODE, [item['code'] for item in monitor.status(self.root)['publication_followups']])
+        before_withdrawal = monitor.status(self.root)
+        self.assertIn(CODE, [item['code'] for item in before_withdrawal['publication_followups']])
+        self.assertEqual(before_withdrawal['source_capacity']['active_source_count'], 1)
 
         self.config['excluded_requirements'] = [
             {'code': CODE, 'requirement_id': RID, 'reason': 'Handled externally'}]
@@ -108,6 +126,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.state()['requirements'][RID]['state'], 'excluded')
         self.assertEqual(result['publication_followups'], [])
         self.assertEqual(result['completion_watch']['pending'], [])
+        self.assertEqual(result['source_capacity']['active_source_count'], 0)
         self.assertEqual(fireplay._record(CODE, self.root)['chat']['threadId'], THREAD)
         with self.assertRaisesRegex(WorkflowError, 'User withdrew'):
             monitor.assess(CODE, self.decision(), self.root)
@@ -131,9 +150,32 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(queued), 5)
         self.assertEqual(queued[0], 'APC-20261027-900')
         self.assertIn('APC-20261027-902', queued)
+        self.assertTrue(all(row['queue_scope'] == 'intake_candidate' for row in result['ready_to_dispatch']))
         self.assertFalse(result['priority_policy']['exclude_by_priority'])
         self.assertIn('所有优先级', fireplay.chat('APC-20261027-902', root=self.root)['prompt'])
         self.assertFalse((self.root / 'state/budgets').exists())
+
+    def test_queue_only_counts_remaining_sources_of_locally_owned_in_progress_requirement(self):
+        self.snap['brief']['items'][0].update(description=None, locales=['en'])
+        self.snap['delivery'] = attachment_receipt(self.snap)
+        monitor.scan(self.pages(), self.root)
+        self.assertEqual(monitor.assess(CODE, self.decision(), self.root)['state'], 'admitted')
+        request_path = self.root / 'state/fireplay' / CODE / 'request.json'
+        record = read_json(request_path)
+        self.assertEqual(monitor.dispatch_queue(self.root)[0]['queue_scope'], 'intake_candidate')
+        record['snapshot']['row'].update(status='in_progress', updatedAt=utc_now())
+        write_json(request_path, record)
+        self.assertEqual(monitor.dispatch_queue(self.root)[0]['queue_scope'], 'intake_candidate')
+        record['thread_policy'] = 'one_chat_per_source_video_all_locales'
+        record['videos'][0]['chat'] = {'state': 'ready', 'threadId': THREAD, 'hostId': 'local'}
+        write_json(request_path, record)
+        state = self.state()
+        state['requirements'][RID]['row']['updatedAt'] = '2020-01-01T00:00:00Z'
+        item = monitor.dispatch_queue(self.root, state=state)[0]
+        self.assertEqual(item['queue_scope'], 'owned')
+        self.assertEqual([source['video_index'] for source in item['sources']], [2])
+        state['requirements'][RID]['row'].update(status='not_started', updatedAt='2030-01-01T00:00:00Z')
+        self.assertEqual(monitor.dispatch_queue(self.root, state=state)[0]['queue_scope'], 'intake_candidate')
 
     def test_partial_failed_or_changed_pagination_never_advances_checkpoint(self):
         spec = self.pages()

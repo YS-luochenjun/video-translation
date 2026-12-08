@@ -136,7 +136,10 @@ class BatchBudgetTests(unittest.TestCase):
     def test_model_task_budget_blocks_before_any_provider_call(self):
         run = self.runs[0]
         self.reserve(run, 'a'*64, 60)
-        data = {'payload': {'model': selected('tts')}, 'estimated_credits': 1}
+        write_json(run / 'inputs/request.json', {'target_language': 'en'})
+        data = {'payload': {'model': selected('tts'), 'input': {'language_code': 'en',
+                'dialogue': [{'text': 'Test.', 'voice': 'EXAVITQu4vr4xnSDxMaL'}]}},
+                'speech_ids': ['opening'], 'estimated_credits': 1}
         client = Mock()
         with patch.object(model_tasks, 'packet', return_value=data), patch.object(workflow, 'execution_limits', return_value={
                 'max_paid_jobs_per_run': 2, 'max_estimated_credits_per_run': 60}):

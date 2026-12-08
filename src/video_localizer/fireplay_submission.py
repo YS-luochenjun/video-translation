@@ -23,12 +23,13 @@ def _canonical_materials(value, *, include_prior_binding=False, require_bound_id
     if require_bound_ids and not isinstance(bound_ids, list):
         return []
     for i, package in fireplay._active_packages(value):
-        imported = operations.get(f'import-{i}', {})
-        verified = operations.get(f'verify-{i}', {})
-        mid = imported.get('result', {}).get('material_id')
-        if (imported.get('state') == verified.get('state') == 'verified' and fireplay._uuid(mid)
-                and (bound_ids is None or mid in bound_ids)):
-            rows.append({'material_id': mid, 'locale': package['locale'], 'sha256': package['sha256']})
+        mid = fireplay._verified_material_id(value, i)
+        if fireplay._uuid(mid) and (bound_ids is None or mid in bound_ids):
+            row = {'material_id': mid, 'locale': package['locale'], 'sha256': package['sha256']}
+            reuse = package.get('direct_reuse') or {}
+            if fireplay._package_phases(value, i) == ('reuse',):
+                row['expected_youtube_id'] = reuse['youtube_video_id']
+            rows.append(row)
     return rows
 
 
@@ -113,6 +114,20 @@ def coverage(record, video, root=ROOT):
             'missing_locales': sorted(expected - accepted), 'complete': expected == accepted and bool(expected)}
 
 
+def delivery_youtube_id(verification, material):
+    from . import fireplay
+
+    if verification.get('view') != 'delivery' or material.get('type') != 'video':
+        return None
+    url = material.get('videoUrl')
+    if isinstance(url, str):
+        try:
+            return fireplay.youtube_id(url)
+        except ValueError:
+            return None
+    return None
+
+
 def verify_completion(code, spec, root=ROOT):
     """Bind full requirement coverage to a current platform read, never its status label."""
     from datetime import datetime, timezone
@@ -153,19 +168,15 @@ def verify_completion(code, spec, root=ROOT):
                 elif mid in seen:
                     reason = 'material_reused_for_different_source_locale'
                 else:
-                    seen.add(mid)
-                    accepted = {'video_index': video['index'], **material}
-                    platform_material = actual[mid]
-                    if verification.get('view') == 'delivery' and platform_material.get('type') == 'video':
-                        url = platform_material.get('videoUrl')
-                        if isinstance(url, str):
-                            try:
-                                youtube_id = fireplay.youtube_id(url)
-                            except ValueError:
-                                youtube_id = None
-                            if youtube_id:
-                                accepted['delivery_youtube_id'] = youtube_id
-                    verified.append(accepted)
+                    youtube_id = delivery_youtube_id(verification, actual[mid])
+                    if material.get('expected_youtube_id') and youtube_id != material['expected_youtube_id']:
+                        reason = 'historical_youtube_video_mismatch'
+                    else:
+                        seen.add(mid)
+                        accepted = {'video_index': video['index'], **material}
+                        if youtube_id:
+                            accepted['delivery_youtube_id'] = youtube_id
+                        verified.append(accepted)
             if reason:
                 missing.append({'video_index': video['index'], 'locale': locale, 'reason': reason})
     result = {'code': code, 'requirement_id': record['requirement_id'], 'content_version': record['content_version'],
@@ -201,11 +212,15 @@ def completion_gate(record, root=ROOT):
     path = folder / 'completion-check.json'
     value = read_json(path) if path.exists() else {}
     expected = {(v['index'], locale) for v in record['videos'] for locale in v['targets']}
-    actual = {(r.get('video_index'), r.get('locale')): (r.get('material_id'), r.get('sha256'))
-              for r in value.get('verified', [])}
-    current = {(v['index'], m['locale']): (m['material_id'], m.get('sha256'))
+    current = {(v['index'], m['locale']): (m['material_id'], m.get('sha256'), m.get('expected_youtube_id'))
                for v in record['videos'] for m in bound_materials(record, v, root)
                if not _held_material(v, m, root, record['code'])}
+    actual = {}
+    for row in value.get('verified', []):
+        key = row.get('video_index'), row.get('locale')
+        expected_youtube_id = current.get(key, (None, None, None))[2]
+        if not expected_youtube_id or row.get('delivery_youtube_id') == expected_youtube_id:
+            actual[key] = (row.get('material_id'), row.get('sha256'), expected_youtube_id)
     complete = (value.get('complete') is True and value.get('content_version') == record['content_version']
                 and value.get('requirement_id') == record['requirement_id'] and set(actual) == expected
                 and len(value.get('verified', [])) == len(expected) and actual == current and bool(expected))

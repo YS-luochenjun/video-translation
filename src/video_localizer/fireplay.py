@@ -23,6 +23,22 @@ ATTACHMENT_HOST = 'material-library.mixberry.io'
 VIDEO_SUFFIXES = ('.mp4', '.mov', '.webm')
 REQUIREMENT_CONTENT_FIELDS = ('id', 'code', 'deptId', 'title', 'description', 'refText',
                               'assetType', 'quantity', 'locales', 'channels')
+REQUIREMENT_CODE_ALIASES = {
+    'RD-20261207-001': ('RD（产研）-20261207-001', '01a24f84-c716-7905-95cd-da94dcb491e3'),
+}
+
+
+def local_requirement_row(row):
+    for code, (platform_code, requirement_id) in REQUIREMENT_CODE_ALIASES.items():
+        if row.get('code') in (code, platform_code):
+            require(row.get('id') == requirement_id, 'Requirement code alias UUID mismatch')
+            if row['code'] == platform_code:
+                return {**row, 'code': code, 'platform_code': platform_code}
+    return row
+
+
+def platform_requirement_code(code):
+    return REQUIREMENT_CODE_ALIASES.get(code, (code, None))[0]
 
 
 def payload(value):
@@ -74,7 +90,8 @@ def youtube_id(url):
 
 
 def _rows(response, code):
-    rows = [x for x in payload(response).get('items', []) if x.get('code') == code]
+    rows = [local_requirement_row(row) for row in payload(response).get('items', [])
+            if row.get('code') in (code, platform_requirement_code(code))]
     require(len(rows) == 1, 'Exact requirement not found or ambiguous; follow list pagination, never use a prefix match')
     return rows[0]
 
@@ -82,13 +99,17 @@ def _rows(response, code):
 def _text_sources(brief, fields):
     text = '\n'.join(str(brief.get(field) or '') for field in fields)
     sources, seen = [], set()
-    pattern = (r'https://[^\s<>"\]】）)]+'
+    pattern = (r'https://[^\s<>"\]】）)，。；]+'
                r'|(?im:^[ \t]*(?:youtube[ \t_-]*id[ \t]*[:：][ \t]*)?'
                r'(?P<bare_id>[A-Za-z0-9_-]{11})[ \t]*$)')
     for match in re.finditer(pattern, text):
         url = f"https://www.youtube.com/watch?v={match['bare_id']}" if match['bare_id'] else match.group()
         url = url.rstrip('.,;，。；')
         video_id = youtube_id(url)
+        if not video_id:
+            prefix = re.split(r'[\u3400-\u9fff]', url, maxsplit=1)[0]
+            if prefix != url and (video_id := youtube_id(prefix)):
+                url = prefix
         pinterest_id = pin_id(url)
         key = video_id or (f'pinterest:{pinterest_id}' if pinterest_id else url)
         if key not in seen and (video_id or pinterest_id or urlsplit(url).path.lower().endswith(VIDEO_SUFFIXES)):
@@ -113,8 +134,13 @@ def _attachment_sources(response, summary):
         require(isinstance(url, str) and _uuid(attachment_id), 'Video attachment needs its exact ID and URL')
         parsed = urlsplit(url)
         expected = f"/requirement-attachments/{summary['id']}/{attachment_id}"
+        legacy_path = any(parsed.path == expected + suffix for suffix in VIDEO_SUFFIXES)
+        material_path = (
+            parsed.path.startswith('/materials/')
+            and any(parsed.path.endswith(suffix) for suffix in VIDEO_SUFFIXES)
+        )
         require(parsed.scheme == 'https' and parsed.netloc == ATTACHMENT_HOST
-                and any(parsed.path == expected + suffix for suffix in VIDEO_SUFFIXES)
+                and (legacy_path or material_path)
                 and isinstance(size, int) and not isinstance(size, bool) and size > 0,
                 'Video attachment must match this requirement and include its platform byte size')
         source = {'source_url': url, 'youtube_video_id': None,
@@ -151,7 +177,7 @@ def snapshot(code, spec):
 
 def lookup_packet(code):
     return {'code': _code(code), 'state': 'needs_requirement', 'host_actions': [
-        {'tool': 'requirement_list', 'arguments': {'scope': 'all', 'view': 'summary', 'keyword': code,
+        {'tool': 'requirement_list', 'arguments': {'scope': 'all', 'view': 'summary', 'keyword': platform_requirement_code(code),
                                                   'limit': 50}, 'select': 'Exact code; follow pagination if absent'},
         {'tool': 'requirement_list', 'arguments_from': 'exact summary row id', 'view': 'blind_brief'},
         {'tool': 'requirement_list', 'arguments_from': 'exact summary row id', 'view': 'delivery',
@@ -206,7 +232,7 @@ def pull(spec, root=ROOT):
         require(isinstance(codes, list) and len(codes) == len(set(codes)), 'Need distinct exact requirement codes')
         codes = [_code(code) for code in codes]
         actions = [{'tool': 'requirement_list', 'arguments': {'scope': 'all', 'view': 'summary',
-                    'asset_type': 'video', 'keyword': code, 'limit': 200, 'pagination': 'cursor'}} for code in codes]
+                    'asset_type': 'video', 'keyword': platform_requirement_code(code), 'limit': 200, 'pagination': 'cursor'}} for code in codes]
     else:
         allowed = {'scope', 'status', 'keyword', 'date_from', 'date_to', 'dept_id', 'assignee_ids', 'requester_ids'}
         require(isinstance(query, dict) and not set(query) - allowed and query.get('scope') in ('all', 'department')
@@ -244,6 +270,7 @@ def pull(spec, root=ROOT):
         for row in response['items']:
             if codes and row.get('code') != arguments.get('keyword'):
                 continue
+            row = local_requirement_row(row)
             require(_uuid(row.get('id')), 'Selected requirement needs a real UUID')
             require(row.get('assetType') == 'video', 'Selected requirement is not video')
             _code(row.get('code'))
@@ -531,9 +558,9 @@ def register(code, spec, decision=None, root=ROOT):
         if old:
             require(old['content_version'] == snap['content_version'],
                     'Requirement content changed; preserve the original request/runs/budget and review the revision explicitly')
-            if (not old['videos'] and sources and all(pin_id(v['source_url']) for v in sources)
-                    and _unstarted(old, path.parent)):
-                # Newly supported Pin URLs can unblock unfunded requests with unchanged briefs.
+            if (not old['videos'] and sources
+                    and all(source['youtube_video_id'] or pin_id(source['source_url']) for source in sources)
+                    and row.get('status') == 'not_started' and _unstarted(old, path.parent)):
                 old['videos'] = sources
             require([v['source_url'] for v in old['videos']] == [v['source_url'] for v in sources],
                     'Interpretation changed; explicit revision review required')
@@ -985,6 +1012,7 @@ def start(code, authority, index=1, root=ROOT):
             budget_source = original if index == budget_source_index else inside(
                 root, _video(record, budget_source_index)['source']['path'])
             budget = budgets.open_request({**authority, 'scope_requirement': code,
+                                           'mode': 'reuse' if reused else 'first',
                                            'source': str(budget_source),
                                            'targets': record['targets'] if reused or (dedicated and len(record['videos']) > 1)
                                            else selected_targets}, root)
@@ -1076,7 +1104,9 @@ def prepare_return(code, spec, root=ROOT):
     """Freeze reviewed deliveries; explicit partial batches retain pending locales."""
     from . import bundles
     from .fireplay_publication import require_clear
+    from . import fireplay_reuse
     from .fireplay_reuse import PACKAGE_KIND, eligibility as reuse_eligibility
+    from . import fireplay_translation
     spec = payload(spec)
     index = spec.get('video_index', 1)
     require(isinstance(index, int) and not isinstance(index, bool) and index > 0, 'Invalid return video index')
@@ -1153,7 +1183,8 @@ def prepare_return(code, spec, root=ROOT):
         hashes = {}
         identity_evidence = {}
         for item in spec['packages']:
-            require('historical_reuse' not in item, 'Historical provenance is read from the verified package')
+            require(not {'historical_reuse', 'direct_reuse'}.intersection(item),
+                    'Historical provenance is read from the verified package')
             key = (item['video_index'], item['locale'])
             require(key in expected and key not in seen, 'Duplicate or unexpected deliverable')
             seen.add(key)
@@ -1205,13 +1236,80 @@ def prepare_return(code, spec, root=ROOT):
                                                           source_name, item['locale'])
                 identity_evidence = metadata.get('identity_tag_evidence', {})
                 metadata['name'] = metadata['display_name'] + suffix
+            direct_reuse = None
+            if old_package and not metadata_upgrade:
+                direct_reuse = old_package.get('direct_reuse')
+            elif reused and not spec.get('repair_revision'):
+                detail = read_json(folder / 'evidence/material-detail.json')
+                direct_reuse = _direct_reuse_evidence(
+                    detail, reused['old_material_id'], {**item, **metadata, **reused},
+                    {'publication': publication, 'attribution': attribution}, root)
+            package_reuse_origin = ((reused or {}).get('reuse_origin')
+                                    or (direct_reuse or {}).get('reuse_origin'))
+            package_needs_translation_binding = (
+                (reused or {}).get('needs_translation_binding')
+                or (direct_reuse or {}).get('needs_translation_binding'))
             packages.append({**item, 'sha256': meta['video_sha256'], 'manifest_sha256': file_hash(folder / 'manifest.json'),
                              'file': relative_movie, **metadata,
                              **({'historical_reuse': reused} if reused else {}),
+                             **({'direct_reuse': direct_reuse} if direct_reuse else {}),
+                             **({'reuse_origin': package_reuse_origin} if package_reuse_origin else {}),
+                             **({'needs_translation_binding': True}
+                                if package_needs_translation_binding else {}),
                              **({'publication_acceptance': acceptance} if acceptance else {}),
                              **({'upload_route': upload_route} if upload_route != 'bytes' else {})})
         require(seen and (seen == expected or spec.get('partial') is True),
                 'All requested languages for this video must have reviewed deliveries before return; use partial=true for a reviewed subset')
+        translation_policy = defaults.get('historical_translation_reuse', {}).get(
+            'translation_version_policy', {})
+        anchor_spec = spec
+        if not any(spec.get(key) for key in (
+                'translation_anchor_material_ids', 'translation_lookup', 'material_usage')):
+            preflight_path = fireplay_reuse._preflight_path(
+                code, fireplay_reuse._scope(record, selected_video), root)
+            if preflight_path.is_file():
+                preflight = read_json(preflight_path)
+                inherited = preflight.get('translation_anchor_material_ids') or []
+                if inherited:
+                    anchor_spec = {**spec, 'translation_anchor_material_ids': inherited,
+                                   **({'translation_group_id': preflight['translation_group_id']}
+                                      if preflight.get('translation_group_id') else {})}
+        anchor = fireplay_translation.resolve_anchor(anchor_spec, selected_video)
+        translation_anchor_ids = anchor['material_ids']
+        new_translation_packages = [
+            package for package in packages
+            if not package.get('direct_reuse')
+            or package.get('needs_translation_binding')
+        ]
+        translation_binding = None
+        if translation_policy.get('enabled') and new_translation_packages and translation_anchor_ids:
+            translation_binding = {
+                'state': 'ready',
+                'lookup_tool': translation_policy.get('lookup_tool', 'material_translation_lookup'),
+                'bind_tool': translation_policy.get('bind_tool', 'material_translation_bind'),
+                'anchor_material_ids': translation_anchor_ids,
+                'new_package_locales': [package['locale'] for package in new_translation_packages],
+                'anchor_source': anchor['source'],
+                **({'anchor_translation_group_id': anchor['translation_group_id']}
+                   if anchor.get('translation_group_id') else {}),
+                **({'anchor_lookup_sha256': anchor['lookup_sha256']}
+                   if anchor.get('lookup_sha256') else {}),
+            }
+        submitted_locales = {package['locale'] for package in packages}
+        previous_locales = {package['locale'] for package in (prior or {}).get('packages', [])}
+        pending = [lang for lang in selected_video['targets'] if (index, lang) not in seen]
+        held_locales = [lang for lang in pending if metadata_upgrade or lang not in previous_locales]
+        partial_submissions = list((prior or {}).get('partial_submissions', []))
+        if held_locales and (submitted_locales - previous_locales or
+                             (metadata_upgrade and submitted_locales != previous_locales)):
+            reason = spec.get('partial_reason')
+            require(isinstance(reason, dict)
+                    and reason.get('kind') in ('independent_blocker', 'platform_batch_limit', 'delivery_deadline')
+                    and isinstance(reason.get('detail'), str) and reason['detail'].strip(),
+                    'Wait for all remaining locales or supply partial_reason with an allowed kind and concrete detail')
+            partial_submissions.append({
+                'kind': reason['kind'], 'detail': reason['detail'].strip(),
+                'submitted_locales': sorted(submitted_locales), 'held_locales': held_locales, 'recorded_at': utc_now()})
         verified_identity = dict(cached_identity)
         if identity_evidence.get('pid', {}).get('unresolved_user_ids') == []:
             verified_identity['requester_pid_receipt'] = metadata_inputs['requester_pid_receipt']
@@ -1229,12 +1327,15 @@ def prepare_return(code, spec, root=ROOT):
         context_path = path.parent / 'submission-context.json'
         if not context_path.exists() or read_json(context_path) != context:
             write_json(context_path, context)
-        pending = [lang for lang in selected_video['targets'] if (index, lang) not in seen]
         value = {'schema_version': 1, 'code': code, 'requirement_id': record['requirement_id'],
                  'content_version': record['content_version'], 'video_index': index, 'packages': packages, 'authority': authority,
                  'attribution': attribution,
                  'publication': publication,
                  'operations': {}, 'pending_locales': pending, 'created_at': utc_now(), 'state': 'ready'}
+        if translation_binding:
+            value['translation_binding'] = translation_binding
+        if partial_submissions:
+            value['partial_submissions'] = partial_submissions
         if prior is not None:
             old = prior
             if metadata_upgrade:
@@ -1297,7 +1398,7 @@ def prepare_return(code, spec, root=ROOT):
                                    and (not binding or binding.get('state') == 'verified')
                                    and all(f'import-{number}' in unknown_imports
                                            or (_package_verified(old, number)
-                                               and operations[f'import-{number}']['result']['material_id'] in bound_ids)
+                                               and _verified_material_id(old, number) in bound_ids)
                                            for number, _ in active))
             require((deferred_only or pending_import_only or old.get('state') == 'returned' and
                     old.get('operations', {}).get('bind', {}).get('state') == 'verified')
@@ -1306,11 +1407,20 @@ def prepare_return(code, spec, root=ROOT):
             previous_locales = {p['locale'] for p in old['packages']}
             require(not previous_locales.intersection(p['locale'] for p in packages),
                     'Previously submitted locales cannot be uploaded again')
-            require(pending_import_only or all(old['operations'].get(f'{phase}-{i}', {}).get('state') == 'verified'
-                        for i, _ in active for phase in ('upload', 'import', 'verify')),
+            require(pending_import_only or all(_package_verified(old, number, include_attribution=False)
+                                               for number, _ in active),
                     'Previous partial submission is not fully verified')
             if 'bind' in old['operations']:
                 old.setdefault('binding_history', []).append(old['operations'].pop('bind'))
+            if 'translation-bind' in old['operations'] and new_translation_packages:
+                old.setdefault('translation_binding_history', []).append(
+                    old['operations'].pop('translation-bind'))
+                previous_translation = old.get('translation_binding', {})
+                old['translation_binding'] = {
+                    **previous_translation,
+                    'state': 'ready',
+                    'new_package_locales': [package['locale'] for package in new_translation_packages],
+                }
             if pending_import_only:
                 old['pending_import_operations'] = sorted(unknown_imports)
             old['packages'].extend(packages)
@@ -1319,6 +1429,8 @@ def prepare_return(code, spec, root=ROOT):
                                                       if not pending_import_only or
                                                       _package_verified(old, i)}]
             old.update(state='ready', extended_at=utc_now())
+            if partial_submissions:
+                old['partial_submissions'] = partial_submissions
             write_json(path, old)
             return old
         write_json(path, value)
@@ -1374,15 +1486,40 @@ def _active_packages(outbox):
             if p['locale'] not in outbox.get('deferred_uploads', {})]
 
 
-def _package_phases(outbox):
+def _reuse_check(outbox, number):
+    return outbox['operations'].get(f'reuse-{number}', {})
+
+
+def _verified_material_id(outbox, number, *, require_readback=True):
+    reuse = _reuse_check(outbox, number)
+    expected = outbox['packages'][number - 1].get('direct_reuse') or {}
+    if isinstance(reuse, dict) and reuse.get('state') == 'verified' and not reuse.get('bind_fallback'):
+        material_id = reuse.get('result', {}).get('material_id')
+        if material_id and isinstance(expected, dict) and material_id == expected.get('material_id'):
+            return material_id
+    operations = outbox['operations']
+    imported = operations.get(f'import-{number}', {})
+    if (isinstance(imported, dict) and imported.get('state') == 'verified' and
+            (not require_readback or operations.get(f'verify-{number}', {}).get('state') == 'verified')):
+        result = imported.get('result')
+        if isinstance(result, dict):
+            return result.get('material_id')
+    return None
+
+
+def _package_phases(outbox, number):
+    if outbox['packages'][number - 1].get('direct_reuse'):
+        check = _reuse_check(outbox, number)
+        if not check.get('bind_fallback') and not check.get('result', {}).get('fallback_reason'):
+            return ('reuse',)
     if outbox.get('attribution', {}).get('designer_ids'):
         return ('upload', 'import', 'attribute', 'verify')
     return ('upload', 'import', 'verify')
 
 
-def _package_verified(outbox, number):
+def _package_verified(outbox, number, *, include_attribution=True):
     return all(outbox['operations'].get(f'{phase}-{number}', {}).get('state') == 'verified'
-               for phase in _package_phases(outbox))
+               for phase in _package_phases(outbox, number) if include_attribution or phase != 'attribute')
 
 
 def _unknown_import(operations, number):
@@ -1420,6 +1557,31 @@ def _binding_packages(outbox):
     return [(number, package) for number, package in active if _package_verified(outbox, number)]
 
 
+def _translation_binding_required(outbox):
+    binding = outbox.get('translation_binding') or {}
+    operation = outbox.get('operations', {}).get('translation-bind', {})
+    if operation.get('state') == 'verified':
+        return False
+    return binding.get('state') in {'ready', 'unknown', 'manual_review'}
+
+
+def _package_needs_translation_binding(package):
+    return bool(package.get('needs_translation_binding')
+                or package.get('direct_reuse', {}).get('needs_translation_binding')
+                or package.get('historical_reuse', {}).get('needs_translation_binding'))
+
+
+def _translation_material_ids(outbox):
+    binding = outbox.get('translation_binding') or {}
+    anchors = binding.get('anchor_material_ids') or []
+    translated = [_verified_material_id(outbox, number) for number, package in _binding_packages(outbox)
+                  if not package.get('direct_reuse') or _package_needs_translation_binding(package)]
+    ids = list(dict.fromkeys([*anchors, *translated]))
+    require(all(_uuid(value) for value in ids) and len(ids) >= 2,
+            'Translation binding needs an anchor and at least one verified new material')
+    return ids
+
+
 def _next_operation(outbox, package_index=None):
     operations = outbox['operations']
     active = _active_packages(outbox)
@@ -1433,7 +1595,7 @@ def _next_operation(outbox, package_index=None):
         active = [(i, item) for i, item in active if i == package_index]
     deferred = None
     for number, item in active:
-        for phase in _package_phases(outbox):
+        for phase in _package_phases(outbox, number):
             key = f'{phase}-{number}'
             if operations.get(key, {}).get('state') != 'verified':
                 if key in pending_imports and phase == 'import' and _unknown_import(operations, number):
@@ -1446,11 +1608,13 @@ def _next_operation(outbox, package_index=None):
             prior = next((entry for entry in reversed(outbox.get('binding_history', []))
                           if entry.get('state') == 'verified'), {})
             bound_ids = set(prior.get('result', {}).get('material_ids', []))
-        if any(operations[f'import-{number}']['result']['material_id'] not in bound_ids
+        if any(_verified_material_id(outbox, number) not in bound_ids
                for number, _ in _binding_packages(outbox)):
             return 'bind', 'bind', None
         if deferred:
             return deferred
+    if package_index is None and _translation_binding_required(outbox):
+        return 'translation-bind', 'translation_bind', None
     elif package_index is None and active and binding.get('state') != 'verified':
         return 'bind', 'bind', None
     return None, None, None
@@ -1559,38 +1723,40 @@ def dispatch_presign_batch(code, execute=False, root=ROOT, index=1):
         require(outbox['content_version'] == record['content_version'], 'Requirement content changed before dispatch')
         operations = outbox['operations']
         ready = [(f'upload-{number}', package) for number, package in _active_packages(outbox)
-                 if package.get('upload_route') == 'presign' and f'upload-{number}' not in operations][:200]
+                 if package.get('upload_route') == 'presign' and f'upload-{number}' not in operations
+                 and 'upload' in _package_phases(outbox, number)][:200]
         if len(ready) < 2:
             return {'state': 'insufficient_ready_presigns', 'ready': [key for key, _ in ready],
                     'external_call_executed': False}
+        attempts = outbox.get('upload_attempts', {})
         hashes = {}
         items, transfers = [], []
         for key, package in ready:
             _verify_frozen_package(code, record, package, root, hashes)
             items.append(_presign_item(package, root))
-            transfers.append({'operation_id': key, 'file': package['file'], 'sha256': package['sha256']})
+            transfers.append({'operation_id': key, 'upload_attempt': len(attempts.get(key, [])) + 1,
+                              'file': package['file'], 'sha256': package['sha256']})
         require(len({(item['file_name'], item['file_size']) for item in items}) == len(items),
                 'Batch presigns need distinct file name and size pairs')
         operation_ids = [key for key, _ in ready]
         batch = {'tool': 'material_r2_presign_upload', 'arguments': {'items': items},
                  'operation_ids': operation_ids, 'state': 'unknown', 'dispatched_at': utc_now(),
                  'content_version': outbox['content_version']}
-        attempts = outbox.get('upload_attempts', {})
         batch['id'] = 'presign-batch-' + object_hash(
             [outbox['content_version'], operation_ids, items, [len(attempts.get(key, [])) for key in operation_ids]])[:16]
         if execute:
             from .fireplay_upload_queue import acquire
 
-            for (key, package), item in zip(ready, items):
+            for (key, package), item, transfer in zip(ready, items, transfers):
                 acquire(code, index, key, {**package, 'outbox': str(path.relative_to(root))}, root)
                 operations[key] = {'id': key, 'tool': batch['tool'], 'arguments': {'items': [item]}, 'state': 'unknown',
                                    'materialize': None, 'dispatched_at': batch['dispatched_at'],
-                                   'content_version': batch['content_version'], 'presign_batch_id': batch['id']}
-                if attempts.get(key):
-                    operations[key]['attempt'] = len(attempts[key]) + 1
+                                   'content_version': batch['content_version'], 'presign_batch_id': batch['id'],
+                                   'attempt': transfer['upload_attempt'], 'presign_checkpoint_required': True}
             write_json(path, outbox)
         return {'state': 'dispatch_once' if execute else 'preview', 'operation': batch, 'transfers': transfers,
-                'external_call_executed': False}
+                'external_call_executed': False,
+                'next': 'Record each presign response with fireplay-receipt and its upload_attempt before sending any PUT.'}
 
 
 def dispatch_import_batch(code, execute=False, root=ROOT, index=1):
@@ -1739,6 +1905,19 @@ def dispatch(code, execute=False, root=ROOT, index=1, package_index=None):
             batch = _dispatch_attribution_batch(code, record, outbox, path, execute, root)
             if batch is not None:
                 return batch
+        if phase == 'reuse':
+            if not existing:
+                _fresh(record)
+                require(outbox['content_version'] == record['content_version'], 'Requirement content changed before dispatch')
+                existing = {'id': key, 'tool': 'material_detail',
+                            'arguments': {'material_id': item['direct_reuse']['material_id']},
+                            'state': 'awaiting_read', 'read_only': True}
+                if execute:
+                    outbox['operations'][key] = existing
+                    write_json(path, outbox)
+            return {'state': 'needs_material_verification', 'operation': existing, 'external_call_executed': False,
+                    'next': 'Read the exact historical material once and record the response (including any error) '
+                            'with fireplay-receipt. Continue dispatch to bind it or use the normal upload route.'}
         if phase == 'verify':
             material_id = outbox['operations'][key.replace('verify', 'import')]['result']['material_id']
             operation = {'id': key, 'tool': 'material_detail', 'arguments': {'material_id': material_id},
@@ -1748,6 +1927,35 @@ def dispatch(code, execute=False, root=ROOT, index=1, package_index=None):
                 outbox['operations'][key] = operation
                 write_json(path, outbox)
             return {'state': 'needs_material_verification', 'operation': operation, 'external_call_executed': False}
+        if phase == 'translation_bind':
+            from . import fireplay_translation
+            if existing:
+                return {'state': 'manual_review_required' if existing.get('state') == 'conflict'
+                        else 'needs_reconciliation',
+                        'operation': existing, 'external_call_executed': False,
+                        'next': ('Resolve the translation-group conflict with a human while preserving the '
+                                 'original groups and receipt.'
+                                 if existing.get('state') == 'conflict'
+                                 else 'Read the exact translation binding receipt before retrying.')}
+            if not existing:
+                _fresh(record)
+                require(outbox['content_version'] == record['content_version'],
+                        'Requirement content changed before dispatch')
+                arguments = fireplay_translation.bind_request(
+                    (outbox.get('translation_binding') or {}).get('anchor_material_ids', [])[0],
+                    [_verified_material_id(outbox, number) for number, package in _binding_packages(outbox)
+                     if not package.get('direct_reuse') or _package_needs_translation_binding(package)])
+                existing = {'id': key, 'tool': fireplay_translation.BIND_TOOL,
+                            'arguments': arguments['arguments'], 'state': 'unknown',
+                            'dispatched_at': utc_now(), 'content_version': outbox['content_version']}
+                if execute:
+                    outbox['operations'][key] = existing
+                    (outbox.setdefault('translation_binding', {})).update(
+                        state='unknown', request=existing['arguments'])
+                    write_json(path, outbox)
+            return {'state': 'dispatch_once' if execute else 'preview', 'operation': existing,
+                    'external_call_executed': False,
+                    'next': 'Execute material_translation_bind once and save the actual response with fireplay-receipt.'}
         if existing:
             if existing.get('state') == 'retryable_conflict':
                 outbox.setdefault('upload_attempts', {}).setdefault(key, []).append(existing)
@@ -1763,8 +1971,14 @@ def dispatch(code, execute=False, root=ROOT, index=1, package_index=None):
                     return {'state': 'needs_reconciliation', 'operation': batch, 'pending_material_ids': pending,
                             'next': 'Read the pending material IDs and save verified details with fireplay-receipt '
                                     'using the batch ID. Do not repeat the batch write.'}
+                if phase == 'upload' and existing.get('presign'):
+                    return {'state': 'needs_reconciliation', 'operation': existing, 'external_call_executed': False,
+                            'next': 'Read the saved public resource with GET and verify the complete file before any retry.'}
                 return {'state': 'needs_reconciliation', 'operation': existing,
-                        'next': ('Read the exact resource and binding first. A transient Fireplay import failure '
+                        'next': ('For an explicit material rejection, record the original response with a fresh '
+                                 'requirement delivery read-back to recover eligible historical materials.'
+                                 if phase == 'bind' and existing.get('last_observed_receipt') else
+                                 'Read the exact resource and binding first. A transient Fireplay import failure '
                                  'can use bounded fireplay-dispatch --retry-import if the locale is still missing.'
                                  if phase == 'import' and existing.get('tool') == 'material_upload_from_url' else
                                  'Read platform state/logs and record real verification; do not dispatch again')}
@@ -1808,19 +2022,20 @@ def dispatch(code, execute=False, root=ROOT, index=1, package_index=None):
             for number, package in active_packages:
                 if repair and str(number) not in replaced and not inside(root, package['package']).exists():
                     from .fireplay_publication import require_clear
-                    imported = outbox['operations'][f'import-{number}']
-                    verified = outbox['operations'][f'verify-{number}']
-                    material_id = imported['result']['material_id']
-                    require(imported['state'] == verified['state'] == 'verified'
-                            and verified['result']['material_id'] == material_id
-                            and material_id in repair['base_material_ids'],
+                    material_id = _verified_material_id(outbox, number)
+                    verified = (_reuse_check(outbox, number) if _package_phases(outbox, number) == ('reuse',)
+                                else outbox['operations'][f'verify-{number}'])
+                    require(material_id in repair['base_material_ids']
+                            and verified.get('result', {}).get('material_id') == material_id,
                             'Expired carried package needs its original verified material binding')
                     require_clear(code, _video(record, package['video_index'])['source']['sha256'],
                                   package['sha256'], root)
                 else:
                     _verify_frozen_package(code, record, package, root, hashes)
-            ids = [outbox['operations'][f'import-{i}']['result']['material_id'] for i, _ in active_packages]
-            require(len(ids) == len(set(ids)), 'Binding materials must be distinct across source locales')
+            ids = [_verified_material_id(outbox, number) for number, _ in active_packages]
+            require(all(_uuid(material_id) for material_id in ids)
+                    and len({material_id.lower() for material_id in ids}) == len(ids),
+                    'Binding materials must be verified and distinct across source locales')
             arguments = {'items': [{'requirement_id': outbox['requirement_id'], 'material_ids': ids}]}
             if repair:
                 tool = 'requirement_replace_materials'
@@ -1831,8 +2046,13 @@ def dispatch(code, execute=False, root=ROOT, index=1, package_index=None):
                 arguments['items'][0]['base_material_ids'] = base
         operation = {'id': key, 'tool': tool, 'arguments': arguments, 'materialize': materialize,
                      'state': 'unknown', 'dispatched_at': utc_now(), 'content_version': outbox['content_version']}
+        if phase == 'bind' and any(entry.get('state') == 'rejected' for entry in outbox.get('binding_history', [])):
+            operation['id'] = f'bind-after-rejection-{object_hash(operation)[:16]}'
         if phase == 'upload' and outbox.get('upload_attempts', {}).get(key):
             operation['attempt'] = len(outbox['upload_attempts'][key]) + 1
+        if tool == 'material_r2_presign_upload':
+            operation.update(attempt=operation.get('attempt', 1), presign_checkpoint_required=True,
+                             video_sha256=item['sha256'])
         if execute:
             if renew_binding:
                 outbox.setdefault('binding_history', []).append(outbox['operations'].pop('bind'))
@@ -1855,7 +2075,9 @@ def dispatch(code, execute=False, root=ROOT, index=1, package_index=None):
                 operation = {**operation, 'arguments_file': str(args_file)}
         return {'state': 'dispatch_once' if execute else 'preview', 'operation': operation,
                 'external_call_executed': False,
-                'next': 'Reuse the current tool schema already discovered in this session; discover again only if missing or changed. Execute once under recorded authority and save the real response with fireplay-receipt.'}
+                'next': ('Record the presign response with fireplay-receipt and its upload_attempt before sending PUT.'
+                         if tool == 'material_r2_presign_upload' else
+                         'Reuse the current tool schema already discovered in this session; discover again only if missing or changed. Execute once under recorded authority and save the real response with fireplay-receipt.')}
 
 
 def _verify_material_detail(material, material_id, package, outbox, root):
@@ -1871,6 +2093,75 @@ def _verify_material_detail(material, material_id, package, outbox, root):
                        'Material read-back lost verified designer attribution')
     return {'material_id': material_id, 'name': material['name'], 'tags': sorted(tags),
             'shared_dept_id': material['sharedDeptId']}
+
+
+def _direct_reuse_evidence(detail, material_id, package, outbox, root):
+    from .fireplay_reuse import _resource
+
+    try:
+        material = detail['material']
+        reuse_origin = (package.get('reuse_origin')
+                        or package.get('historical_reuse', {}).get('reuse_origin')
+                        or package.get('direct_reuse', {}).get('reuse_origin'))
+        needs_translation_binding = (
+            package.get('needs_translation_binding')
+            or package.get('direct_reuse', {}).get('needs_translation_binding')
+            or package.get('historical_reuse', {}).get('needs_translation_binding'))
+        if reuse_origin in {'translation_group', 'unassociated_translation'}:
+            access = material.get('access') or material
+            require(material.get('id') == material_id and material.get('type') == 'video'
+                    and access.get('canUse') is True
+                    and material.get('status') in {'available', 'deployed'}
+                    and not material.get('isInfringed') and not material.get('deletedAt'),
+                    'Historical translation material is unavailable or cannot be reused')
+            tags = {tag.get('name') if isinstance(tag, dict) else tag
+                    for tag in material.get('tags', [])}
+            from .languages import resolve
+            locale = resolve(package['locale'], root)['target_language']
+            observed_locales = set()
+            for tag in tags:
+                try:
+                    observed_locales.add(resolve(tag, root)['target_language'])
+                except WorkflowError:
+                    continue
+            require(locale in observed_locales,
+                    'Historical translation material is missing its current language tag')
+            resource = _resource(detail, material_id)
+            current = next(row for row in material['resources'] if row['id'] == resource['id'])
+            video_id = youtube_id(current.get('url') or material.get('currentVideoUrl')
+                                  or material.get('videoUrl') or '')
+            return {
+                'material_id': material_id,
+                'name': material.get('name'),
+                'tags': sorted(tags),
+                'shared_dept_id': material.get('sharedDeptId'),
+                'resource_sha256': object_hash(resource),
+                **({'youtube_video_id': video_id} if video_id else {}),
+                **({'reuse_origin': reuse_origin} if reuse_origin else {}),
+                **({'needs_translation_binding': True} if needs_translation_binding else {}),
+            }
+        verified = _verify_material_detail(material, material_id, package, outbox, root)
+        attribution = outbox['attribution']
+        require(not attribution.get('designer_dids')
+                and set(material['designerIds']) == set(attribution.get('designer_ids') or []),
+                'Historical material needs exact designer attribution')
+        resource = _resource(detail, material_id)
+        current = next(row for row in material['resources'] if row['id'] == resource['id'])
+        url = current['url']
+        video_id = youtube_id(url)
+        require(urlsplit(url).scheme == 'https' and video_id and video_id == current.get('youtubeVideoId')
+                and video_id == youtube_id(material.get('currentVideoUrl') or material.get('videoUrl') or '')
+                and not material.get('isOfflineVideo') and resource['md5'],
+                'Historical material needs an available YouTube link for the reviewed video resource')
+        return {
+            **verified,
+            'youtube_video_id': video_id,
+            'resource_sha256': object_hash(resource),
+            **({'reuse_origin': reuse_origin} if reuse_origin else {}),
+            **({'needs_translation_binding': True} if needs_translation_binding else {}),
+        }
+    except (WorkflowError, KeyError, TypeError, ValueError, AttributeError):
+        return None
 
 
 def _accepted_import(raw, operation, package, outbox, material_id, root):
@@ -2034,6 +2325,140 @@ def _batch_upload_evidence(spec):
     return {'presign_batch_id': spec['presign_batch_id'], 'response': response, 'transfer': evidence}
 
 
+def _upload_resource(raw):
+    result = {}
+    for field, alias in (('publicUrl', 'public_url'), ('resourceId', 'resource_id')):
+        values = list(dict.fromkeys(_collect(raw, field) + _collect(raw, alias)))
+        require(len(values) == 1, 'Upload receipt is missing or ambiguous')
+        result[field] = values[0]
+    from .kie import public_url
+    public_url(result['publicUrl'])
+    require(_uuid(result['resourceId']), 'Invalid uploaded resource id')
+    return result
+
+
+def _record_presign(spec, operation, package, outbox, path, root, index):
+    require(spec.get('video_sha256') == package['sha256'], 'Presign receipt must match the frozen video hash')
+    raw = payload(spec['response'])
+    require(not raw.get('skipped') and raw.get('success') is not False and not raw.get('error')
+            and raw.get('code') in (None, 0, 200), 'Presign response must be successful')
+    if 'items' in raw:
+        raw = _presign_batch_item(raw, operation)
+    else:
+        require(not operation.get('presign_batch_id'), 'Batch presign receipt needs the returned items')
+    resource = _upload_resource(raw)
+    public = urlsplit(resource['publicUrl'])
+    require(not (public.query or public.fragment), 'Presign receipt requires the unsigned public resource URL')
+    attempt = spec['upload_attempt']
+    identity = object_hash([operation['content_version'], package['sha256']])
+    observed = path.with_name('receipts') / f'{index}-{operation["id"]}-presign-attempt-{attempt}-{identity}.json'
+    checkpoint = {**resource, 'bytes': operation['arguments']['items'][0]['file_size'],
+                  'sha256': package['sha256'], 'upload_attempt': attempt}
+    saved = read_json(observed) if observed.exists() else None
+    prior = operation.get('presign')
+    require(all(value is None or value == checkpoint for value in (saved, prior)),
+            'Recorded presign resource cannot be changed for this attempt')
+    if saved is None:
+        write_json(observed, checkpoint)
+    if prior is None:
+        operation.update(presign=checkpoint, last_observed_receipt=str(observed.relative_to(root)))
+        write_json(path, outbox)
+    if saved is not None or prior is not None:
+        return {'state': 'needs_reconciliation', 'presign': checkpoint, 'external_call_executed': False,
+                'next': 'Check the original resource with GET if the previous transfer result is unknown.'}
+    return {'state': 'presigned', 'presign': checkpoint, 'external_call_executed': False}
+
+
+def _checkpointed_transfer(spec, checkpoint):
+    transfer = spec['transfer']
+    require(isinstance(transfer, dict), 'Upload transfer must be an object')
+    require(transfer.get('http_method', 'PUT') in ('PUT', 'GET')
+            and type(transfer.get('http_status')) is int
+            and type(transfer.get('completed')) is bool
+            and type(transfer.get('bytes')) is int and transfer['bytes'] >= 0
+            and isinstance(transfer.get('sha256'), str) and re.fullmatch(r'[a-f0-9]{64}', transfer['sha256']),
+            'Upload transfer needs a method, HTTP status, completion flag, byte count and SHA256')
+    proof = {field: transfer[field] for field in ('completed', 'http_method', 'http_status', 'bytes', 'sha256')
+             if field in transfer}
+    if proof.get('http_method') == 'GET':
+        require(transfer.get('url') == checkpoint['publicUrl'], 'GET must read the saved public resource URL')
+        proof['url'] = checkpoint['publicUrl']
+    response = {field: checkpoint[field] for field in ('publicUrl', 'resourceId')}
+    return {'upload_attempt': spec['upload_attempt'], 'response': response, 'transfer': proof}
+
+
+def _binding_readback(spec, outbox, operation):
+    verification = payload(spec['verification'])
+    rows = [row for row in verification.get('items', []) if row.get('id') == outbox['requirement_id']]
+    require(len(rows) == 1, 'Binding needs an exact requirement read-back')
+    row = rows[0]
+    require(row.get('materialSelection', {}).get('status') != 'waiting_selection',
+            'Platform requires user material selection; show its selection URL and wait')
+    require(verification.get('serverTime') and
+            datetime.fromisoformat(verification['serverTime'].replace('Z', '+00:00')) >=
+            datetime.fromisoformat(operation['dispatched_at']),
+            'Binding verification must be a current read-after-write response')
+    return verification, row
+
+
+def _bind_rejection_fallback(raw, spec, outbox, operation, observed, root):
+    if (operation.get('tool') != 'requirement_bind_materials' or 'verification' not in spec
+            or outbox.get('settled_locale_repair') or raw.get('skipped')):
+        return None
+    expected = set(operation['arguments']['items'][0]['material_ids'])
+    direct = {package['direct_reuse']['material_id']: number for number, package in _binding_packages(outbox)
+              if _package_phases(outbox, number) == ('reuse',)}
+    if not expected.intersection(direct):
+        return None
+    if any(re.fullmatch(r'408|425|429|5\d\d', str(raw.get(field))) for field in ('code', 'http_status', 'statusCode')):
+        return None
+    failures = [raw, *(row for row in (raw.get('results') or []) if isinstance(row, dict)
+                       and (row.get('requirement_id') or row.get('requirementId')) == outbox['requirement_id'])]
+    rejected_ids = set()
+    unscoped = False
+    for failure in failures:
+        if failure.get('success') is not False or any(
+                re.fullmatch(r'408|425|429|5\d\d', str(failure.get(field)))
+                for field in ('code', 'http_status', 'statusCode')):
+            continue
+        message = ' '.join(str(failure.get(field) or '') for field in ('error', 'message'))
+        if re.search(r'time.?out|timed out|temporar|retry|超时|暂时|重试', message, re.I):
+            continue
+        if not re.search(r'\bmaterial\b[^.。]*\b(?:cannot be used|not usable|unavailable|not available)\b'
+                         r'|素材[^.。]*(?:不可用|无法使用|无权使用|没有使用权限)', message, re.I):
+            continue
+        named = failure.get('material_id') or failure.get('materialId')
+        mentioned = {material_id for material_id in expected if material_id.lower() in message.lower()}
+        if isinstance(named, str):
+            rejected_ids.update(material_id for material_id in expected if material_id.lower() == named.lower())
+        elif mentioned:
+            rejected_ids.update(mentioned)
+        else:
+            unscoped = True
+    if not rejected_ids and not unscoped:
+        return None
+    verification, row = _binding_readback(spec, outbox, operation)
+    checked = datetime.fromisoformat(verification['serverTime'].replace('Z', '+00:00'))
+    require(verification.get('view') == 'delivery' and isinstance(row.get('materials'), list)
+            and -60 <= (datetime.now(timezone.utc) - checked).total_seconds() <= 600,
+            'Binding fallback needs a fresh delivery view with the complete material list')
+    missing = expected - {material['id'] for material in row['materials']}
+    if unscoped and len(missing) == 1:
+        rejected_ids.update(missing)
+    affected = missing.intersection(direct, rejected_ids)
+    if not affected:
+        return None
+    evidence = str(observed.relative_to(root))
+    for material_id in affected:
+        _reuse_check(outbox, direct[material_id])['bind_fallback'] = evidence
+    operation.update(state='rejected', rejected_material_ids=sorted(affected))
+    outbox.setdefault('binding_history', []).append(outbox['operations'].pop('bind'))
+    outbox['state'] = 'ready'
+    return {'state': 'fallback_to_upload', 'locales': sorted(outbox['packages'][direct[mid] - 1]['locale']
+                                                           for mid in affected),
+            'next': 'Continue normal dispatch for the affected locales.'}
+
+
 def receipt(code, operation_id, spec, root=ROOT, index=1):
     """Record real connector receipts. Binding needs a separate read-after-write proof."""
     if operation_id.startswith('import-batch-'):
@@ -2046,6 +2471,8 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
     with lock(_folder(code, root) / 'request.lock'):
         outbox = read_json(path)
         key = operation_id.split('-retry-', 1)[0] if operation_id.startswith('import-') else operation_id
+        if operation_id.startswith('bind-after-rejection-'):
+            key = 'bind'
         operation = outbox['operations'].get(key)
         if operation and operation.get('id') != operation_id and any(
                 attempt['previous_operation']['id'] == operation_id
@@ -2055,11 +2482,53 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
             return {'state': 'superseded_receipt', 'operation_id': operation_id,
                     'receipt': str(observed.relative_to(root))}
         require(operation and operation.get('id') == operation_id, 'Operation was not dispatched')
+        if operation_id.startswith('reuse-'):
+            require('response' in spec, 'Record the actual material detail response or connector error')
+            digest = object_hash(spec)
+            if operation['state'] == 'verified':
+                require(operation['receipt_sha256'] == digest, 'Verified receipt cannot be overwritten')
+                return operation
+            package = outbox['packages'][int(key.split('-')[1]) - 1]
+            try:
+                response = payload(spec['response'])
+                require(response.get('success') is not False and not response.get('error')
+                        and response.get('code') in (None, 0, 200), 'Material detail read failed')
+                result = _direct_reuse_evidence(response, operation['arguments']['material_id'], package, outbox, root)
+            except (WorkflowError, KeyError, ValueError, TypeError):
+                result = None
+            expected = package['direct_reuse']
+            fields = ('material_id', 'resource_sha256', 'youtube_video_id')
+            if not result or any(result[field] != expected[field] for field in fields):
+                result = {'fallback_reason': 'Historical YouTube material could not be verified for this return'}
+            operation.update(state='verified', result=result, receipt_sha256=digest, verified_at=utc_now())
+            write_json(path.parent / 'receipts' / f'{index}-{operation_id}-{digest}.json', spec)
+            write_json(path, outbox)
+            return operation
         require(not (operation_id.startswith('attribute-') and operation.get('batch_id')),
                 'Record attribution through its original batch ID')
+        is_presign = operation.get('tool') == 'material_r2_presign_upload'
+        checkpointed = is_presign and (operation.get('presign_checkpoint_required') or 'upload_attempt' in spec)
         if operation_id.startswith('upload-') and (operation.get('presign_batch_id') or spec.get('presign_batch_id')):
             require(spec.get('presign_batch_id') == operation.get('presign_batch_id'),
                     'Batch presign receipt must reference the dispatched batch ID')
+        require(is_presign or not operation_id.startswith('upload-') or 'upload_attempt' not in spec,
+                'Presign attempt receipt requires a presign upload')
+        if checkpointed:
+            attempt = spec.get('upload_attempt')
+            require(type(attempt) is int and attempt == operation.get('attempt', 1),
+                    'Presign receipt must reference the current upload attempt')
+            package = outbox['packages'][int(key.split('-')[1]) - 1]
+            if 'transfer' not in spec:
+                require(operation['state'] == 'unknown', 'Presign checkpoint requires an unknown upload')
+                response = spec.get('response')
+                if not (isinstance(response, dict) and response.get('isError')):
+                    return _record_presign(spec, operation, package, outbox, path, root, index)
+                require(not operation.get('presign'), 'The upload attempt already has a saved presign receipt')
+                spec = {'upload_attempt': attempt, 'response': {'isError': True}}
+            else:
+                require(operation.get('presign'), 'Record the presign receipt before uploading the file')
+                spec = _checkpointed_transfer(spec, operation['presign'])
+        elif is_presign and operation.get('presign_batch_id'):
             spec = _batch_upload_evidence(spec)
         if operation['state'] == 'verified':
             require(operation['receipt_sha256'] == object_hash(spec), 'Verified receipt cannot be overwritten')
@@ -2074,23 +2543,20 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
             if isinstance(raw_value, dict) and raw_value.get('isError'):
                 release(code, index, operation_id, 'explicit_connector_rejection', root)
         raw = payload(raw_value)
+        if key == 'bind':
+            fallback = _bind_rejection_fallback(raw, spec, outbox, operation, observed, root)
+            if fallback:
+                write_json(path, outbox)
+                return fallback
         require(not raw.get('skipped') and raw.get('success') is not False and not raw.get('error')
                 and raw.get('code') in (None, 0, 200),
                 'Failed/skipped write is not a successful receipt; reconcile before retry')
         reused_verification = None
         if operation_id.startswith('upload-'):
-            if operation.get('presign_batch_id'):
+            if operation.get('presign_batch_id') and not checkpointed:
                 raw = _presign_batch_item(raw, operation)
-            result = {}
-            for field in ('publicUrl', 'resourceId'):
-                alias = {'publicUrl': 'public_url', 'resourceId': 'resource_id'}[field]
-                values = list(dict.fromkeys(_collect(raw, field) + _collect(raw, alias)))
-                require(len(values) == 1, 'Upload receipt is missing or ambiguous')
-                result[field] = values[0]
-            from .kie import public_url
-            public_url(result['publicUrl'])
-            require(_uuid(result['resourceId']), 'Invalid uploaded resource id')
-            if operation.get('tool') == 'material_r2_presign_upload':
+            result = raw if checkpointed else _upload_resource(raw)
+            if is_presign:
                 transfer = spec.get('transfer', {})
                 package = outbox['packages'][int(operation_id.split('-')[1]) - 1]
                 if transfer.get('http_method') == 'GET':
@@ -2102,9 +2568,9 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
                     require(transfer.get('http_method', 'PUT') == 'PUT'
                             and transfer.get('http_status') in (200, 201, 204),
                             'Presigning is not an upload; record the successful binary PUT')
-                    if operation.get('presign_batch_id'):
+                    if checkpointed or operation.get('presign_batch_id'):
                         require(transfer.get('bytes') == operation['arguments']['items'][0]['file_size'],
-                                'Batch presign upload needs the complete file byte count')
+                                'Presign upload needs the complete file byte count')
                 require(transfer.get('completed') is True and transfer.get('sha256') == package['sha256'],
                         'Upload verification needs the exact reviewed bytes')
         elif operation_id.startswith('import-'):
@@ -2138,18 +2604,36 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
             package = outbox['packages'][int(operation_id.split('-')[1]) - 1]
             result = _verify_material_detail(material, operation['arguments']['material_id'],
                                              package, outbox, root)
+        elif operation_id == 'translation-bind':
+            from . import fireplay_translation
+            result = fireplay_translation.bind_receipt(
+                spec.get('response'), operation['arguments']['material_ids'])
+            if result['state'] == 'manual_review':
+                operation.update(state='conflict', result=result, receipt_sha256=object_hash(spec),
+                                 verified_at=utc_now())
+                outbox.setdefault('translation_binding', {}).update(
+                    state='manual_review', conflict=result['conflicting_groups'],
+                    receipt_sha256=result['receipt_sha256'])
+                write_json(_folder(code, root) / 'receipts' / f'{index}-{operation_id}.json', spec)
+                write_json(path, outbox)
+                return operation
         else:
-            verification = payload(spec['verification'])
-            rows = [r for r in verification.get('items', []) if r.get('id') == outbox['requirement_id']]
-            require(len(rows) == 1, 'Binding needs an exact requirement read-back')
-            row = rows[0]
-            require(row.get('materialSelection', {}).get('status') != 'waiting_selection', 'Platform requires user material selection; show its selection URL and wait')
-            actual = {m['id'] for m in row.get('materials', [])}
+            from .fireplay_submission import delivery_youtube_id
+
+            verification, row = _binding_readback(spec, outbox, operation)
+            actual_materials = {material['id']: material for material in row.get('materials', [])}
+            actual = set(actual_materials)
             expected = set(operation['arguments']['items'][0]['material_ids'])
             require(expected.issubset(actual), 'Platform read-back does not contain all submitted materials')
             bound_packages = [(number, item) for number, item in _binding_packages(outbox)
-                              if outbox['operations'][f'import-{number}']['result']['material_id'] in expected]
+                              if _verified_material_id(outbox, number) in expected]
             require(len(bound_packages) == len(expected), 'Binding receipt must match the frozen source locales')
+            for number, package in bound_packages:
+                if _package_phases(outbox, number) == ('reuse',):
+                    reuse = package['direct_reuse']
+                    require(delivery_youtube_id(verification, actual_materials[reuse['material_id']])
+                            == reuse['youtube_video_id'],
+                            'Historical material read-back no longer matches the reviewed YouTube video')
             record = _record(code, root)
             if operation.get('tool') == 'requirement_replace_materials':
                 from .fireplay_submission import bound_materials
@@ -2161,16 +2645,20 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
                         'Platform read-back still contains the replaced material')
                 require(actual == expected | siblings,
                         'Platform read-back differs from the replacement and retained source bindings')
-            require(verification.get('serverTime') and
-                    datetime.fromisoformat(verification['serverTime'].replace('Z', '+00:00')) >=
-                    datetime.fromisoformat(operation['dispatched_at']),
-                    'Binding verification must be a current read-after-write response')
             result = {'material_ids': sorted(expected), 'verification_sha256': object_hash(verification)}
             outbox['state'] = 'returned'
             accepted = {p['locale'] for _, p in bound_packages}
             outbox['pending_locales'] = [lang for lang in _video(record, index)['targets'] if lang not in accepted]
         operation.update(state='verified', result=result, receipt_sha256=object_hash(spec), verified_at=utc_now())
-        write_json(_folder(code, root) / 'receipts' / f'{index}-{operation_id}.json', spec)
+        receipt_id = 'bind' if key == 'bind' else operation_id
+        write_json(_folder(code, root) / 'receipts' / f'{index}-{receipt_id}.json', spec)
+        if operation_id == 'translation-bind':
+            outbox.setdefault('translation_binding', {}).update(
+                state='verified',
+                translation_group_id=result['translation_group_id'],
+                material_ids=result['material_ids'],
+                added_material_ids=result['added_material_ids'],
+                receipt_sha256=result['receipt_sha256'])
         if reused_verification is not None:
             verify_key = f'verify-{slot}'
             outbox['operations'][verify_key] = {
@@ -2183,7 +2671,7 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
         if operation_id.startswith('upload-'):
             from .fireplay_upload_queue import release
             release(code, index, operation_id, 'verified', root)
-        if operation_id == 'bind':
+        if key == 'bind':
             for package_index, item in bound_packages:
                 record = _record(code, root)
                 video = _video(record, item['video_index'])
@@ -2193,11 +2681,11 @@ def receipt(code, operation_id, spec, root=ROOT, index=1):
                         write_json(run / 'outputs/external-submission.json', {
                             'provider': 'Fireplay', 'requirement_id': outbox['requirement_id'],
                             'video_sha256': item['sha256'], 'material_ids': result['material_ids'],
-                            'material_id': outbox['operations'][f'import-{package_index}']['result']['material_id'],
+                            'material_id': _verified_material_id(outbox, package_index),
                             'publication': outbox['publication'], 'tags': item['tags'], 'name': item['display_name'],
                             'outbox': str(path.relative_to(root)), 'binding_receipt': operation['receipt_sha256'],
                             'status': 'bound_verified', 'requirement_status_changed': False, 'at': utc_now()})
-        if operation_id == 'bind':
+        if key == 'bind':
             from .fireplay_submission import verify_completion
             from .fireplay_reuse_index import refresh_request
             completion = verify_completion(code, spec['verification'], root)

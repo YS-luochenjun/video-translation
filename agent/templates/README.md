@@ -28,7 +28,7 @@ knowledge-promotion 的 delivery_modes 仅限定适用模式；language_match �
 
 ## 历史兼容
 
-[local-tts.json](legacy/local-tts.json) 仅描述已有 Piper 声音的参数身份，供核验和复用旧产物；新配音使用当前 Gemini TTS 路径。它不属于新任务的默认模板，历史结果缺失时不重新启动旧模型。
+[local-tts.json](legacy/local-tts.json) 描述已有 Piper 声音的参数身份，供核验和复用旧产物。新配音使用 `tts-packet` 的需求固定路线。
 
 routing_assessment 的三类条件与保留源内容分支见 [信息载体方法](../../knowledge/rules/content-led-localization-v1.md)。清单中的 pending 示例不能直接通过：替换实际 primary_type、reason、evidence，按 speech/visual 填 method_choices 的首选、备选、切换及停止依据；每句 speech_role 标明旁白/对白等职责及稳定 character_id。retrieval_role=required 的方法在适用时完整返回，选择调用仍由 Agent 判断。
 

@@ -320,27 +320,34 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result['execution_median_seconds'], 100)
         self.assertEqual(result['language_average'], {'seconds': sum(retained) / 34, 'count': 17, 'total': 20})
 
-    def test_daily_production_counts_first_versions_and_excludes_reuse_or_old_requests(self):
+    def test_daily_production_counts_reuse_and_distinct_rework_versions(self):
         self.fixture()
         self.collector.sync()
         self.put('config/ledger.json', {'efficiency_start_date': '2026-11-27', 'efficiency_timezone': 'Asia/Shanghai'})
         start, zone = self.ledger.efficiency_settings()
         current = {**self.req(), 'code': 'ACM-20261127-001', 'platform_created_at': '2026-11-26T16:00:00Z',
-                   'reuses': [{'video_id': 'video:1', 'locale': 'ja'}]}
+                   'reuses': [{'video_id': 'video:1', 'locale': 'ja',
+                               'completed_at': '2026-11-28T02:00:00Z', 'sha256': 'reused'}]}
         old = {**current, 'code': 'ACM-20261126-001', 'id': 'old'}
         tasks = self.ledger.task_rows()
         for task in tasks:
             task['created_at'] = '2026-11-26T16:05:00Z'
             if task['video_id'] == 'video:1':
                 task['first_complete_at'] = {'es': '2026-11-27T03:00:00Z', 'fr': '2026-11-28T01:00:00Z',
-                                             'ja': '2026-11-28T02:00:00Z'}[task['locale']]
+                                             'ja': None}[task['locale']]
+                if task['first_complete_at']:
+                    task['versions'] = [{'sha256': task['locale'], 'at': task['first_complete_at']}]
         old_task = {**tasks[0], 'id': 'old-task', 'requirement_id': old['id'], 'first_complete_at': '2026-11-28T01:00:00Z'}
         self.ledger.reconcile([current, old], [*tasks, old_task], {})
         finished = next(task for task in tasks if task['video_id'] == 'video:1' and task['locale'] == 'es')
-        self.ledger.reconcile([current, old], [{**finished, 'first_complete_at': '2026-11-29T01:00:00Z'}], {})
+        revised = {**finished, 'first_complete_at': '2026-11-29T01:00:00Z',
+                   'versions': [{'sha256': 'reworked-es', 'at': '2026-11-29T01:00:00Z'},
+                                {'sha256': 'reworked-es', 'at': '2026-11-29T02:00:00Z'}]}
+        self.ledger.reconcile([current, old], [revised], {})
+        self.ledger.reconcile([current, old], [{**revised, 'versions': [], 'first_complete_at': None}], {})
         selected = self.ledger.efficiency_scope([current, old], start, zone)
         result = self.ledger.daily_production(selected, '2026-11-29T04:00:00Z', start, zone)
-        self.assertEqual(result['days'], [{'date': '2026-11-29', 'count': 0}, {'date': '2026-11-28', 'count': 1},
+        self.assertEqual(result['days'], [{'date': '2026-11-29', 'count': 1}, {'date': '2026-11-28', 'count': 2},
                                           {'date': '2026-11-27', 'count': 1}])
 
     def test_multivideo_scope_dedup_partial_outputs_and_restart(self):

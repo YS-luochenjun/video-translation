@@ -333,6 +333,7 @@ def _replace_untransferred_presign(path, old, value, grant, root, digest):
     result = deepcopy(old)
     result['packages'][number - 1] = replacement
     result['operations'].pop(key)
+    result['operations'].pop(f'reuse-{number}', None)
     result.setdefault('binding_history', []).append(result['operations'].pop('bind'))
     result.setdefault('upload_deferral_history', []).append(result['deferred_uploads'].pop(locale))
     result.setdefault('revision_history', []).append({
@@ -383,7 +384,7 @@ def _replace_settled_locale(path, old, value, grant, root, digest):
     result = deepcopy(old)
     for slot, replacement in selected.items():
         result['packages'][slot - 1] = replacement
-        for phase in ('upload', 'import', 'attribute', 'verify'):
+        for phase in ('reuse', 'upload', 'import', 'attribute', 'verify'):
             result['operations'].pop(f'{phase}-{slot}', None)
         result.get('upload_attempts', {}).pop(f'upload-{slot}', None)
     for phase, field in (('import', 'import_batches'), ('attribute', 'attribution_batches')):
@@ -412,6 +413,8 @@ def return_revision(path, old, value, grant, root):
     This changes the active delivery record only. Previously bound platform
     materials and all of their receipts remain in the immutable archive.
     """
+    from . import fireplay
+
     require(grant.get('authority') == 'user' and grant.get('authorization_ref')
             and grant.get('source_quote') and grant.get('reason'),
             'Return revision needs the actual user repair instruction')
@@ -434,9 +437,8 @@ def return_revision(path, old, value, grant, root):
     # uncertain write or a dispatched binding with this pre-binding branch.
     unbound = (grant.get('unbound_reviewed_repair') is True and 'bind' not in operations
                and bool(old.get('packages'))
-               and all(operations.get(f'{phase}-{i}', {}).get('state') == 'verified'
-                       for i, _ in enumerate(old['packages'], 1)
-                       for phase in ('upload', 'import', 'verify')))
+               and all(fireplay._package_verified(old, number, include_attribution=False)
+                       for number, _ in enumerate(old['packages'], 1)))
     unsent = _unexecuted_quality_repair(old, grant, root, digest)
     require((settled or unbound or unsent)
             and (unsent or all(op.get('state') == 'verified' for op in operations.values())),

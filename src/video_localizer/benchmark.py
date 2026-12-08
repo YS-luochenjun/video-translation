@@ -10,7 +10,7 @@ import math
 import subprocess
 from statistics import median
 
-from .ledger import now, packed, seconds
+from .ledger import digest, now, packed, seconds
 
 KEY = 'benchmark:activation'
 PREFIX = 'benchmark:sample:'
@@ -33,6 +33,20 @@ def revision(root):
         return value if len(value) == 40 and all(c in '0123456789abcdef' for c in value) else None
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def source_hashes_filled(db, sample, req):
+    row = db.execute('SELECT data FROM scopes WHERE requirement_id=? AND scope_id=?',
+                     (req['id'], sample['scope_id'])).fetchone()
+    before = json.loads(row['data'])['definition'] if row else []
+    after = req['scope']
+    if before == after or len(before) != len(after):
+        return False
+    if digest([req.get('content_version'), before]) != sample['scope_id']:
+        return False
+    return all(old == new or (old['source_sha256'] is None and bool(new['source_sha256'])
+                              and old == {**new, 'source_sha256': None})
+               for old, new in zip(before, after))
 
 
 def update(ledger):
@@ -81,6 +95,10 @@ def update(ledger):
                           'received_at': req['received_at'], 'enrolled_at': now(),
                           'profile_version': activation['settings']['profile_version'],
                           'code_revision': revision(ledger.root), 'first_output': None}
+            if (not sample['first_output'] and not sample.get('tracking_ended_at')
+                    and sample['scope_id'] != req['scope_id'] and source_hashes_filled(db, sample, req)):
+                sample.setdefault('prior_scope_ids', []).append(sample['scope_id'])
+                sample['scope_id'] = req['scope_id']
             same_scope = sample['scope_id'] == req['scope_id'] and not sample.get('tracking_ended_at')
             sample['scope_changed'] = not same_scope
             if same_scope:
@@ -167,13 +185,14 @@ def timing(sample, events, clock):
     clock = min(clock, seconds(sample.get('tracking_ended_at')) or clock)
     lower = seconds(sample['received_at'])
     first = seconds((sample.get('first_output') or {}).get('at'))
+    scope_ids = {sample['scope_id'], *sample.get('prior_scope_ids', [])}
     intervals, activity, waits, opened, running = [], [], [], None, 0
     for event in sorted(events, key=lambda e: (seconds(e['occurred_at']) or seconds(e['recorded_at']) or 0, e.get('id', ''))):
         data, kind = event['data'], event['kind']
         if event.get('run_id') and event['run_id'] not in sample.get('run_ids', []):
             continue
         at = seconds(event['occurred_at']) or seconds(event['recorded_at'])
-        if at is None or at < lower or at > clock or (data.get('scope_id') and data['scope_id'] != sample['scope_id']):
+        if at is None or at < lower or at > clock or (data.get('scope_id') and data['scope_id'] not in scope_ids):
             continue
         if kind == 'stage_recorded' and not data.get('parent_id'):
             a, b = seconds(data.get('started_at')), seconds(data.get('ended_at'))

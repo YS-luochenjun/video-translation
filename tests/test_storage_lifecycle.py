@@ -447,6 +447,48 @@ class StorageLifecycleTests(unittest.TestCase):
         write_json(run / 'analysis/new-plan.json', {'stage': 'translation'})
         self.assertNotIn('runs/external', self.paths())
 
+    def test_verified_late_binding_preserves_close_only_for_current_delivery(self):
+        run = self.close('late-bind')
+        code = 'KEY-20261201-019'
+        requirement_id = '00000000-0000-4000-8000-000000000001'
+        material_id = '00000000-0000-4000-8000-000000000002'
+        digest = 'b' * 64
+        binding = {'code': code, 'requirement_id': requirement_id,
+                   'content_version': 'version', 'video_index': 1}
+        outbox = f'state/fireplay/{code}/return-1.json'
+        write_json(run / 'inputs/fireplay.json', binding)
+        write_json(run / 'inputs/request.json', {'target_language': 'es'})
+        current = {**binding, 'videos': [{'index': 1, 'members': [run.name],
+                                         'source': {'sha256': 'a' * 64}, 'targets': ['es']}]}
+        current_path = self.root / f'state/fireplay/{code}/request.json'
+        write_json(current_path, current)
+        write_json(self.root / outbox, {
+            **binding, 'state': 'returned', 'packages': [{'locale': 'es', 'sha256': digest}],
+            'operations': {'bind': {'state': 'verified', 'receipt_sha256': 'c' * 64,
+                                    'result': {'material_ids': [material_id]}},
+                           'import-1': {'state': 'verified', 'result': {'material_id': material_id}},
+                           'verify-1': {'state': 'verified'}}})
+        marker = self.root / 'state/storage-closed/late-bind.json'
+        self.age(run, 3)
+        stamp = (self.now - timedelta(days=2)).timestamp()
+        os.utime(marker, (stamp, stamp))
+        receipt_path = run / 'outputs/external-submission.json'
+        receipt = {'provider': 'Fireplay', 'status': 'bound_verified',
+                   'video_sha256': digest, 'outbox': outbox, 'requirement_id': requirement_id,
+                   'material_id': material_id, 'binding_receipt': 'c' * 64}
+        write_json(receipt_path, receipt)
+        self.assertIn('runs/late-bind', self.paths())
+        for field in ('video_sha256', 'binding_receipt', 'material_id'):
+            with self.subTest(field=field):
+                write_json(receipt_path, {**receipt, field: 'wrong'})
+                self.assertNotIn('runs/late-bind', self.paths())
+        write_json(receipt_path, receipt)
+        write_json(current_path, {**current, 'content_version': 'revised'})
+        self.assertNotIn('runs/late-bind', self.paths())
+        write_json(current_path, current)
+        write_json(run / 'outputs/new-production.json', {'changed': True})
+        self.assertNotIn('runs/late-bind', self.paths())
+
     def test_resumed_failed_state_does_not_expire_as_old_terminal_work(self):
         run = self.run_folder('resumed-failure', 'failed')
         self.age(run, 8)

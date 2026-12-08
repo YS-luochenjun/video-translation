@@ -4,11 +4,12 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from video_localizer import cli
+from video_localizer import cli, workflow
 from video_localizer import audio_review_outage as outage
 from video_localizer.common import WorkflowError, file_hash, read_json, write_json
+from video_localizer.kie import ApiError
 from video_localizer.model_routing import policy
 
 
@@ -107,6 +108,77 @@ class AudioReviewOutageTests(unittest.TestCase):
             result = outage.review_with_fallback(self.run)
         self.assertEqual(result['state'], 'remote_review_unavailable')
         self.assertEqual([call.kwargs['model'] for call in analyze.call_args_list], self.models)
+
+    def review_after_primary_failure(self, error, elapsed=180, changed_audio=False, backup_error=None):
+        for index in range(len(self.models)):
+            (self.run / 'jobs' / f'{index}.json').unlink()
+        self.asset('analysis/audio.wav', b'original audio')
+        target = self.asset(f'review/{self.video_hash[:12]}/audio.wav', b'candidate audio')
+        write_json(self.run / 'outputs/candidate.json', {
+            'plan_id': 'plan', 'path': 'outputs/final.mp4', 'sha256': self.video_hash})
+        write_json(self.run / 'inputs/request.json', {'target_language': 'French'})
+        client = Mock()
+        client.upload.side_effect = [f'https://example.test/{index}.wav' for index in range(4)]
+        clock = Mock(return_value=1000)
+
+        def analyze(urls, prompt, model, **kwargs):
+            if model == self.models[0]:
+                clock.return_value += elapsed
+                if changed_audio:
+                    target.write_bytes(b'revised audio')
+                raise ApiError(error, ambiguous=True)
+            if backup_error:
+                raise ApiError(backup_error, ambiguous=True)
+            return {'id': 'backup-response', 'choices': [{'message': {'content': '{"has_speech": true}'}}],
+                    'credits_consumed': 0.17}
+
+        client.analyze_audio.side_effect = analyze
+        limits = {'max_paid_jobs_per_run': 40, 'max_estimated_credits_per_run': 60}
+        with (patch.object(workflow, 'KieClient', return_value=client),
+              patch.object(workflow, 'monotonic', clock),
+              patch.object(workflow, 'current_plan', return_value={'id': 'plan'}),
+              patch.object(workflow.media, 'probe', return_value={'has_audio': True}),
+              patch.object(workflow, 'execution_limits', return_value=limits),
+              patch('video_localizer.batches.reserve', return_value=None) as reserve,
+              patch('video_localizer.batches.sync')):
+            result = outage.review_with_fallback(self.run)
+            if not changed_audio:
+                self.assertEqual(outage.review_with_fallback(self.run)['state'], result['state'])
+        self.assertEqual([call.kwargs['model'] for call in client.analyze_audio.call_args_list], self.models)
+        self.assertEqual([call.args[2] for call in reserve.call_args_list], [2, 5])
+        primary, backup = [read_json(self.run / 'jobs' / f"{row['job']}.json") for row in result['review_attempts']]
+        self.assertEqual(primary['state'], 'ambiguous')
+        self.assertIsNone(primary.get('credits_consumed'))
+        return client, backup
+
+    def test_transport_timeout_reuses_the_ordered_pair_without_a_second_paid_attempt(self):
+        client, backup = self.review_after_primary_failure('KIE transport/response failure (TimeoutError)')
+        self.assertEqual(client.upload.call_count, 2)
+        self.assertEqual(client.analyze_audio.call_args_list[0].args[0], client.analyze_audio.call_args_list[1].args[0])
+        self.assertTrue(backup['reused_audio_uploads'])
+        self.assertNotIn('example.test', json.dumps(backup))
+
+    def test_expired_uploads_are_refreshed_before_backup_submission(self):
+        client, backup = self.review_after_primary_failure('KIE transport/response failure (TimeoutError)', elapsed=300)
+        self.assertEqual(client.upload.call_count, 4)
+        self.assertFalse(backup['reused_audio_uploads'])
+
+    def test_media_fetch_failure_uses_fresh_uploads_for_backup(self):
+        client, backup = self.review_after_primary_failure('KIE HTTP 502: Audio files could not be opened.')
+        self.assertEqual(client.upload.call_count, 4)
+        self.assertFalse(backup['reused_audio_uploads'])
+
+    def test_changed_audio_hash_uses_fresh_uploads_for_backup(self):
+        client, backup = self.review_after_primary_failure('KIE HTTP 502: Bad Gateway', changed_audio=True)
+        self.assertEqual(client.upload.call_count, 4)
+        self.assertFalse(backup['reused_audio_uploads'])
+
+    def test_failed_backup_on_reused_urls_keeps_both_paid_attempts_bounded(self):
+        client, backup = self.review_after_primary_failure(
+            'KIE transport/response failure (TimeoutError)', backup_error='KIE HTTP 502: Bad Gateway')
+        self.assertEqual(client.upload.call_count, 2)
+        self.assertTrue(backup['reused_audio_uploads'])
+        self.assertEqual(backup['state'], 'ambiguous')
 
     def test_cli_dual_provider_outage_can_continue_the_command_chain(self):
         write_json(self.run / 'outputs/candidate.json', {'sha256': self.video_hash})

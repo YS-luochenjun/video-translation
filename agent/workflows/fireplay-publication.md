@@ -24,7 +24,20 @@
    用户明确授权替换一个已核验语种的绑定时，完整且已结算的原片回传可用单包 `partial:true` 和 `repair_revision:{authority:"user",authorization_ref,source_quote,reason,previous_outbox_sha256,replace_material_id}`。归档原回传，仅重开该语种；其他素材和已核验操作原样复用。绑定调用 `requirement_replace_materials` 前核对真实可见的原绑定；读回必须同时确认新版及其余语种仍在、旧版已解绑。保留旧素材库记录。
 3. 多语种按[整批回传](#整批回传)派发。`fireplay-dispatch` 加 `--execute` 先登记unknown并准备参数，宿主核对当前工具合同后实际执行一次。用 `fireplay-receipt CODE OPERATION FILE --video N` 按 operation.id 登记回执，批量入库按实际 `item_index` 分项核验。批次部分成功时，失败或缺失项保留unknown并进入待补清单，已核验项继续归属和绑定。补齐后累积绑定并保留前次回执。同一原片的绑定写入须先核对当前在途绑定。未知上传与入库适用[缺项补交](#缺项补交)，未知绑定及其他写入沿原操作对账。不自行补无依据的confirmed参数。仅文件上传unknown且尚未入库时，可由 `fireplay.defer_unknown_upload` 登记用户明确不重传的决定或Agent基于真实超时回执的暂缓观察（authority、authorization_ref、source_quote），保留原unknown操作和全部包/编号，仅继续本批其他语种。暂缓语种留在pending_locales；绑定只含已核验语种，不把部分回传报告为全部完成，也不自动恢复或重发暂缓上传。
 4. 已冻结的包沿原上传路线恢复。单个文件或明确需要单项恢复时用普通派发，可用 `--package-index N` 精确选择冻结包。显式 `upload_route: bytes` 使用 `material_r2_upload_from_bytes`，实际 Base64 参数文件不打印。单条、批量和补入库均通过普通 MCP 素材参数入库，提供实际 `shared_dept_id` 及英文标签，省略 `VedioSouce`。网页路线使用普通素材上传。YouTube 上传由 Fireplay 平台协调。
+
+   逐语种检查已审核历史成片的包内素材详情。已有可用 YouTube 链接，且名称、英文标签、共享组、设计师归属和视频资源符合本次提交时，普通派发返回只读 `reuse-N`。宿主执行一次 `material_detail`，以 `{response:实际读回或连接错误}` 登记回执。核对通过后与同批新入库素材一起绑定原素材 ID，沿用其 YouTube 链接。绑定读回使用当前 `delivery` 视图，直绑素材的 YouTube 视频 ID 必须与已审核版本一致。核验通过后按素材首次绑定日期计入本次需求的复用交付。
+
+   详情核对不符或读取失败时，该语种走原 MP4 回传。若平台明确拒绝使用旧素材，用原操作 ID 登记原始拒绝 `response` 和新鲜的 `delivery` 读回 `verification`。只有读回确认未绑定、且能定位到被拒绝的复用素材时，才回退对应语种。后续按派发返回的操作 ID 登记回执。结果未知的绑定沿原操作对账。
+
 5. 普通 MCP 入库有明确逐项成功及真实素材 ID，并且请求已发送正确名称、共享和标签时，执行器复用入库回执。已有完整归属读回时也复用该回执。回执缺失、警告或字段冲突时通过 `material_detail` 补查对应素材，必要时按真实ID修正并重读。绑定使用真实素材ID；在同一需求读回本批素材时同时检查整单覆盖。平台要求选材时展示 selection URL 并等待。绑定后各run写 `external-submission.json` 并引用持久回执。
+
+### 译版关联
+
+每条新入库素材至少带一个实际语言标签，无法辨识语言时带需求已知的国家标签。视频优先按真实配音、字幕或画面文案确定语言。项目的 `fireplay_materials.verify_tags` 会在素材详情读回时拦截缺少目标语言标签的版本。
+
+新译版入库和标签、共享、设计师归属读回通过后，调用 `material_translation_bind`。参数只传至少两个不同的素材 ID，通常是新译版 ID与同一内容任一已有版本 ID。成功状态包括 `created`、`extended` 和 `unchanged`，必须保存 `translation_group_id`、完整 `material_ids`、`added_material_ids` 及原始回执哈希。仅提供完整 YouTube 链接时，若 `material_translation_lookup` 只返回一个组，程序可从该组自动选择一个已核验素材作为锚点。若返回多个组，必须显式指定组或锚点，不能把不同组猜测合并。版本关联成功后，才把新译版作为当前需求的最终素材交付。
+
+若返回 `conflict`，平台整批不写入。保留冲突组及其素材 ID、原始回执和本次请求，状态记为 `manual_review`。不要拆分请求绕过冲突、不要改动原有分组，也不要把当前需求绑定成功误报为译版关联成功。
 
 ### 缺项补交
 
@@ -32,9 +45,13 @@
 
 用 `fireplay-receipt` 先保存原始瞬时失败回执。即使命令将其判为失败，仍会保存回执。运行 `fireplay-dispatch CODE --video N --retry-import LOCALE SPEC --execute`。`SPEC.reconciliation` 包含 `original_operation`（原单项 ID）、`resource_id`、`video_sha256`、`checked_at`、`outcome`（`not_found` 或 `inconclusive`）及 `evidence:[{path,sha256}]`（保存的实际资源查询与需求绑定读回）。工具登记后按返回的单项原参数调用 Fireplay，并以新 operation.id 登记回执，再核验归属、标签、共享和绑定。迟到的原批次结果保留在原回执，单独核查出现的重复素材。补交耗尽且仍有缺口时交中控处理。
 
-文件上传实际超时并且无可用资源或素材 ID 时，沿 `fireplay-retry-upload` 有界重传。已取得预签名资源但未捕获 PUT 回执时，先查原资源。若完整 GET 为 HTTP 200，且实际读取字节数和 SHA256 匹配冻结成片，可用 `transfer:{completed:true,http_method:"GET",url,http_status,bytes,sha256}` 登记恢复证据并复用原资源。
+原回执为 `MCP_R2_VIDEO_HEAD_FAILED` 时，完整 GET 原公开资源并核对冻结成片哈希。在 `reconciliation.resource_get` 记录 `url`、`http_status:200` 和 `video_sha256`，并将实际下载文件纳入 `evidence`。满足其余补入库条件后沿原资源执行一次有界补入库。
 
-自动重传用完后，若核对发现没有可复用资源或入库记录，且用户另行明确授权补传一次，在 `fireplay-retry-upload` 规格中附本次 `authority`（用户原话及新的授权引用）、最后一次超时证据和 `one_time_retry:{code,video_index,locale,video_sha256,attempt}`。只为该冻结成片增加一次尝试，旧超时与绑定记录继续保留。
+文件上传实际超时且缺少 PUT 回执时，先从原操作的 `presign` 记录读取公开资源。完整 GET 返回 HTTP 200 且字节数、SHA256 匹配冻结成片时，沿原 `upload-N` 登记 `transfer`，填写 `http_method:"GET"`、`url`、`http_status`、`completed:true`、`bytes` 和 `sha256`，并带上原尝试号和适用的批次 ID。随后复用该资源入库。GET 返回 404 或核对不明时，沿 `fireplay-retry-upload` 有界补传。已登记预签名资源的尝试须随 `timeout_evidence` 提交 `reconciliation`，其中 `upload_attempt`、`resource_id`、`url` 必须匹配原记录，附实际 GET 的 `checked_at`（含时区）、`http_method`、`http_status`、`completed`，并在读到完整资源时附 `bytes` 和 `sha256`。连接失败时记录 `http_status:null` 和 `completed:false`。历史未登记资源的尝试按原回执恢复。
+
+已保存预签名但在发送 PUT 前中断时，从原执行记录确认当前尝试未发出 PUT，且原执行者已停止。保存含 `upload_attempt`、`resource_id` 和 `put_dispatched:false` 的真实观察。读取同一资源，GET 明确返回 404 后，将观察文件路径作为 `unstarted_put_evidence` 连同 `reconciliation` 提交给 `fireplay-retry-upload`。仅缺少 PUT 回执不能证明未发送。两种恢复共用原授权和补传上限。
+
+自动重传用完后，若核对发现没有可复用资源或入库记录，且用户另行明确授权补传一次，在 `fireplay-retry-upload` 规格中附本次 `authority`（用户原话及新的授权引用）、当前尝试的恢复证据和 `one_time_retry:{code,video_index,locale,video_sha256,attempt}`。只为该冻结成片增加一次尝试，旧尝试与绑定记录继续保留。
 
 正常回传以批次为单位复用已发现的 MCP 工具合同，不逐素材重新查工具定义、需求组或成员目录。需要刷新需求时先取真实 summary；若 UUID 和 updatedAt 均与登记一致，可直接以 `{"summary":实际新响应}` 执行 `fireplay CODE --snapshot FILE`，自动复用原 brief 和附件回执，不更改任何原始时间戳；版本变化才重新读取完整视图。`fireplay-status` 的 `return_context` 显示同需求、同内容、同组及同执行人的共享/成员回执是否可复用；可用时下一批 spec 省略对应 receipt，成员目录超过原有效期仍刷新。保留平台实际预览/确认要求和未知写入恢复，不因减少查询而绕过。平台受理后不等待或追踪 YouTube。
 
@@ -42,11 +59,13 @@
 
 按原片汇集本次所有待交语种。审核期间并行准备需求组、执行人和命名字段，待各语种实际成片完成审核及发布裁定后，一次登记整批。其余语种仍在正常制作、审核或可继续的局部修复时，继续推进到整批就绪。确有独立阻塞、平台批量限制或明确交付时限时，记录原因，将当前可交语种合成一个批次先提交，其余后续补交。已发起的历史批次沿原操作恢复。
 
+新登记或追加的批次仍有未纳入回传的语种时，`fireplay-return` 的规格须同时填写 `partial:true` 与 `partial_reason`。`partial_reason.kind` 使用 `independent_blocker`、`platform_batch_limit` 或 `delivery_deadline`，`partial_reason.detail` 写清受影响语种、实际阻塞或限制，以及本次需要先交的依据。程序在 `partial_submissions` 保存理由和本次提交、暂留的语种。最后一批补齐所有尚未登记回传的语种时，沿原回传记录追加，继续用 `partial:true` 标记语种子集。已登记批次的重放和原操作恢复沿用既有回执。
+
 常规多语种批次使用 `--batch-presign --execute` 一次申请上传地址，各 MP4 按平台反馈和网络容量并行 PUT 并逐项留回执。待整批传输确认或逐项定位传输异常后，对已确认的文件用 `--batch-import --execute` 一次入库，随后复用同批归属写回和核验结果并统一绑定。只有单项待处理时使用普通派发。遇限流或超时先退避、对账，仅恢复缺项，按实际平台反馈调整后续批次。批量入库回显剥离归属后缀时按冻结的展示名称核验。
 
 本地 MCP `localizer_fireplay` 对应操作为 `batch_presign` 和 `batch_import`，实际派发用 `mode: "execute"`。
 
-同一轮有两个以上未派发的预签名包时，用 `fireplay-dispatch CODE --video N --batch-presign --execute` 一次登记并取得整批 MCP 参数及文件映射。下一批不重派已在途或已核验的包。按返回的文件名与字节数匹配预签名项，不按响应顺序猜。签名 PUT 地址只在传输时使用，不写日志；用每包 `upload-N` 登记 `{presign_batch_id, response, transfer}`，`response` 保留该批文件名、大小、公开资源 URL 和资源 ID 等真实字段，先移除临时 PUT 地址。`transfer` 提供 HTTP 状态、实际传输字节数及成片 SHA256；预签名成功不代表文件上传成功。某项超时只核对或恢复原项，仍按[缺项补交](#缺项补交)推进已确认项。
+同一轮有两个以上未派发的预签名包时，用 `fireplay-dispatch CODE --video N --batch-presign --execute` 一次登记并取得整批 MCP 参数及文件映射。下一批只派发尚未派发的包。按返回的文件名与字节数匹配预签名项。单条和批量预签名均先用每包 `upload-N` 登记 `{upload_attempt, video_sha256, response}`，批量另带 `presign_batch_id`，并用派发文件映射中的 `sha256` 填写 `video_sha256`。`response` 仅提供资源 ID、公开资源 URL 和实际文件映射，临时签名地址只用于传输。收到 `presigned` 回执后才 PUT。重登同一回执时返回 `needs_reconciliation`，传输结果不明则先 GET 原资源。随后沿同一 `upload-N` 提交 `{upload_attempt, transfer}` 及适用的批次 ID，记录 HTTP 状态、完成标记、实际字节数和成片 SHA256，核验通过后该项才可入库。某项超时按[缺项补交](#缺项补交)恢复，同时推进其他已确认项。
 
 需求正文中原有的 YouTube 备注随需求快照保留。入库与交付以 Fireplay 的素材、共享、归属和需求绑定回执为准。
 

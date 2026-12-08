@@ -132,30 +132,46 @@ class LedgerHTTPTests(unittest.TestCase):
         self.put(folder + '/completion-check.json', {
             'requirement_id': 'req1', 'code': self.fireplay['code'], 'content_version': 'v1',
             'request_sha256': request_hash, 'expected_count': 6, 'verified_count': 1,
+            'checked_at': '2026-10-27T10:00:00Z',
             'verified': [{'video_index': 1, 'locale': 'es', 'sha256': video_hash, 'material_id': material_id}],
         })
         package = {'locale': 'es', 'video_index': 1, 'sha256': video_hash,
                    'historical_reuse': {'mode': 'fireplay_translation_reuse', 'old_requirement_code': 'ACM-20261025-001'}}
         outbox = {'requirement_id': 'req1', 'content_version': 'v1', 'video_index': 1, 'packages': [package],
                   'operations': {'import-1': {'state': 'verified', 'result': {'material_id': material_id}}}}
+        direct = {**outbox, 'packages': [{**package, 'direct_reuse': {
+            'material_id': material_id, 'youtube_video_id': 'Translated1'}}],
+                  'operations': {'reuse-1': {'state': 'verified', 'result': {'material_id': material_id}}}}
         path = folder + '/return-1.json'
-        self.put(path, outbox)
-        for url in ('/api/ledger?view=list', '/api/ledger/detail?id=fireplay:req1'):
-            client.request('GET', url)
-            response = client.getresponse()
-            self.assertEqual(response.status, 200)
-            data = json.loads(response.read())
-            row = data['requirement'] if 'requirement' in data else data['requirements'][0]
-            self.assertEqual(row['reuses'], [
-                {'locale': 'es', 'video_id': 'video:1', 'source_requirement_code': 'ACM-20261025-001'},
-            ])
-            self.assertEqual(row['output_count'], 0)
-            self.assertEqual(row['upload_count'], 1)
-            self.assertEqual(row['platform']['verified'], 1)
+        for returned in (outbox, direct):
+            self.put(path, returned)
+            for url in ('/api/ledger?view=list', '/api/ledger/detail?id=fireplay:req1'):
+                client.request('GET', url)
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                data = json.loads(response.read())
+                row = data['requirement'] if 'requirement' in data else data['requirements'][0]
+                self.assertEqual(row['reuses'], [
+                    {'locale': 'es', 'video_id': 'video:1', 'source_requirement_code': 'ACM-20261025-001',
+                     'sha256': video_hash, 'completed_at': '2026-10-27T10:00:00+00:00'},
+                ])
+                self.assertEqual(row['output_count'], 0)
+                self.assertEqual(row['upload_count'], 1)
+                self.assertEqual(row['platform']['verified'], 1)
+        initial = {'state': 'verified', 'verified_at': '2026-10-27T10:00:00Z',
+                   'result': {'material_ids': [material_id]}}
+        later = {**initial, 'verified_at': '2026-10-28T10:00:00Z',
+                 'result': {'material_ids': [material_id, '00000000-0000-0000-0000-000000000002']}}
+        self.put(path, {**direct, 'binding_history': [initial], 'state': 'returned',
+                        'operations': {**direct['operations'], 'bind': later}})
+        client.request('GET', '/api/ledger?view=list')
+        row = json.loads(client.getresponse().read())['requirements'][0]
+        self.assertEqual(row['reuses'][0]['completed_at'], '2026-10-27T10:00:00+00:00')
         for replacement in (
             {**outbox, 'content_version': 'old'},
             {**outbox, 'packages': [{**package, 'sha256': 'a' * 64}]},
             {**outbox, 'operations': {'import-1': {'state': 'verified', 'result': {'material_id': 'other'}}}},
+            {**direct, 'operations': {'reuse-1': {'state': 'awaiting_read'}}},
             {**outbox, 'deferred_uploads': {'es': {}}},
         ):
             self.put(path, replacement)
@@ -229,13 +245,16 @@ class LedgerHTTPTests(unittest.TestCase):
         active = {('fixture', index) for index in range(5, 13)} | {('fixture', 1)}
         with patch('source_capacity.active_sources', return_value=active), patch(
                 'source_capacity.dispatch_queue', return_value=[
-                    {'id': 'fixture', 'code': 'APC-20261124-001', 'sources': originals}]):
+                    {'id': 'other', 'code': 'APC-20261124-002', 'queue_scope': 'intake_candidate',
+                     'sources': [{'video_index': 1, 'state': 'unclaimed', 'source_registered': True}]},
+                    {'id': 'fixture', 'code': 'APC-20261124-001', 'queue_scope': 'owned', 'sources': originals}]):
             snapshot = project_capacity(self.root)
         self.assertEqual(snapshot['active_source_count'], 9)
         self.assertEqual(snapshot['available_source_slots'], 1)
         queue = snapshot['queue']
         self.assertEqual((queue['ready'], queue['waiting'], queue['preparing']), (1, 1, 1))
         self.assertEqual([entry['video_index'] for entry in queue['sources']], [2, 3, 4])
+        self.assertTrue(all(entry['code'] == 'APC-20261124-001' for entry in queue['sources']))
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

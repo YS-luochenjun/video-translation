@@ -12,7 +12,7 @@ bin/va.ps1 work-packet RUN
 bin/va.ps1 work-packet RUN --stage translation
 bin/va.ps1 asr RUN --audio analysis/source.wav
 bin/va.ps1 asr RUN --audio analysis/source.wav --model small --download
-bin/va.ps1 tts-packet RUN --voice Kore --estimate 2
+bin/va.ps1 tts-packet RUN --voice OFFICIAL_ELEVENLABS_VOICE_ID --estimate 2
 bin/va.ps1 audio-mix RUN
 bin/va.ps1 production RUN
 ```

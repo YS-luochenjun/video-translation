@@ -400,7 +400,7 @@ def main(argv=None):
     command.add_argument('--voice', required=True)
     command.add_argument('--estimate', required=True, type=float)
     command.add_argument('--speech-ids', nargs='+')
-    command.add_argument('--fallback-voices', help='Run-relative JSON mapping backup models and speech IDs to verified voice IDs')
+    command.add_argument('--fallback-voices', help='Legacy Gemini policy only: run-relative backup voice assignments')
     command = commands.add_parser('local-tts', help='Reuse existing hash-bound local narration takes; new speech uses tts-packet')
     command.add_argument('run')
     command.add_argument('spec')

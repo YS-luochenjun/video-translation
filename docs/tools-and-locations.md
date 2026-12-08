@@ -9,7 +9,7 @@
 | Codex 识字/图片编辑 | `codex-packet`、`codex-result`；兼容 `bin/ocr.py` | 宿主图片能力；run 的 `analysis/codex/` 记录 |
 | Whisper small ASR，含 VAD | `asr RUN`、兼容 `bin/asr.py` | `.runtime/deps/asr/`、`.runtime/models/asr/small/` |
 | UVR 分轨 | `bin/separate_local_audio.py` | `.runtime/deps/separation/`、`.runtime/models/separation/` |
-| 历史本地声音 | `local-tts` 仅复用完整既有结果 | 旧 `.runtime/models/tts/` 和实际声音保留；新声音用 Gemini TTS |
+| 历史本地声音 | `local-tts` 复用完整既有结果 | 旧声音位于 `.runtime/models/tts/`；新声音用 `tts-packet` 的需求固定路线 |
 | KIE 配音/视频/声音分析 | `tts-packet`、`model-task`、`submit`、`poll`、`audio-analyze` | 远端服务；任务和费用保存于项目账本 |
 | 本地混音 | `audio-mix RUN`、`local_audio.py` | run 中版本化声音、配方和哈希 |
 | 本地图片/帧工具 | `repair-preflight`、`repair-run`、`repair-reconcile` | OpenCV 在 `.runtime/deps/vision/`；LaMa 新推理停用 |

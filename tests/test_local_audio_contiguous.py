@@ -207,6 +207,19 @@ class ContinuousNarrationTest(unittest.TestCase):
             self.assertNotIn('loudnorm', filters[1])
             self.assertEqual(provenance['lines'][1]['speech_balance']['level_profile_issues_after'], [])
 
+            local_audio.save(voice, np.full((rate * 3 // 100, 2), .05, dtype=np.float32), rate)
+            for line in lines:
+                line['voice']['sha256'] = file_hash(voice)
+            (run/'inputs/narration-plan.json').write_text(json.dumps(plan))
+            with patch.object(local_audio, 'source_track', return_value=original), \
+                 patch.object(local_audio.workflow, 'source_path', return_value=source), \
+                 patch.object(local_audio.captions, 'validate_spoken_copy'), \
+                 patch.object(local_audio.media, 'command', return_value=types.SimpleNamespace(stdout='test encoder')), \
+                 patch.object(local_audio.media, 'ffmpeg') as encode_short:
+                with self.assertRaisesRegex(WorkflowError, 'Voice take too short for a1'):
+                    local_audio.mix.__wrapped__(run)
+                encode_short.assert_not_called()
+
     @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
     def test_real_mix_speeds_up_and_slows_down_only_narration(self):
         with tempfile.TemporaryDirectory() as temporary:

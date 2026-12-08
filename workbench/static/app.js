@@ -16,6 +16,7 @@ const list = values => asArray(values).length ? `<ul class="list">${values.map(v
 const section = (title, body, aside='') => `<div class="section-title"><h3>${esc(title)}</h3><span class="quiet">${esc(aside)}</span></div>${body}`;
 const info = (name,value) => `<div class="info"><span>${esc(name)}</span><strong>${esc(value ?? '未记录')}</strong></div>`;
 const documentButton = (path,title='查看正文') => path ? `<button class="table-action" data-document="${esc(path)}">${esc(title)}</button>` : '';
+const kieCreditsPerUnconfirmedCall = 0.58;
 function trimmedAverage(values) {
   const sorted = values.filter(Number.isFinite).sort((left,right)=>left-right);
   const lowCount = Math.floor(sorted.length/20);
@@ -339,10 +340,10 @@ function renderSystem() {
   if (!$('system-usage')) {
     $('content').innerHTML = `<div id="system-usage-summary" class="ledger-cards">
       <div id="system-codex-summary" class="ledger-card"><span>每个已完成会话的平均 Codex Token 用量（截尾）</span><strong>—</strong><small></small></div>
-      <div id="system-kie-summary" class="ledger-card"><span>每个已完成会话的平均 KIE 花费（截尾）</span><strong>—</strong><small></small></div>
+      <div id="system-kie-summary" class="ledger-card"><span>每个已完成会话的平均 KIE 花费</span><strong>—</strong><small></small></div>
     </div><section class="panel system-usage-panel"><h2>已完成会话用量</h2>
       <div id="system-usage" class="table-wrap bounded-table" role="region" aria-label="已完成会话用量表" tabindex="0"></div>
-      <p class="quiet">平均值按各指标的有效样本去掉最低 5% 和最高 10%（各自向下取整）。总量包含全部已记录用量。语种数按整条需求去重，用量按会话记录。缓存命中属于输入，括号内为命中率。— 表示缺少记录。</p>
+      <p class="quiet">平均值按各指标的有效样本去掉最低 5% 和最高 10%（各自向下取整）。KIE 平均值使用费用归属完整的会话，待确认费用按每笔约 ${kieCreditsPerUnconfirmedCall} Credits 估算。总额和明细显示实扣。语种数按整条需求去重，用量按会话记录。缓存命中属于输入，括号内为命中率。— 表示缺少记录。</p>
     </section><div id="system-settings" class="system-grid"></div>`;
     renderSessionUsage();
   }
@@ -387,15 +388,18 @@ function renderSessionUsage() {
   codexSummary.querySelector('small').textContent = sessionUsage
     ? `${tokenSum}${format(recordedTokens.length)} / ${format(sessions.length)} 个会话有记录 · ${format(tokenAverage.count)} 个参与平均`
     : '正在读取会话用量…';
-  const confirmed=sessions.filter(({kie})=>Number.isFinite(kie?.known) && !kie.unknown && !kie.ambiguous);
-  const creditAverage=trimmedAverage(confirmed.map(({kie})=>kie.known));
+  const creditSamples=sessions.filter(({kie})=>Number.isFinite(kie?.known) && !kie.ambiguous);
+  const creditAverage=trimmedAverage(creditSamples.map(({kie})=>
+    kie.known + (kie.unknown ?? 0)*kieCreditsPerUnconfirmedCall));
+  const estimated=creditSamples.some(({kie})=>kie.unknown>0);
   const recordedCredits=sessions.map(({kie})=>kie?.known).filter(Number.isFinite);
   const totalCredits=recordedCredits.reduce((total, credits)=>total+credits,0);
   const creditSum=recordedCredits.length ? `共 ${format(totalCredits)} Credits（已知实扣） · ` : '';
   const summary=$('system-kie-summary');
-  summary.querySelector('strong').textContent=creditAverage.average != null ? `${format(creditAverage.average)} Credits` : '—';
+  summary.querySelector('strong').textContent=creditAverage.average != null
+    ? `${estimated ? '约 ' : ''}${creditAverage.average.toLocaleString('zh-CN',{maximumFractionDigits:2})} Credits` : '—';
   summary.querySelector('small').textContent=sessionUsage
-    ? `${creditSum}${format(confirmed.length)} / ${format(sessions.length)} 个会话费用已确认 · ${format(creditAverage.count)} 个参与平均`
+    ? `${creditSum}${format(creditAverage.count)} 个会话参与平均`
     : '正在读取会话用量…';
   const rows=sessions.map(({title,requirements=[],codex_total,codex_breakdown,kie})=>{
     const cost=!kie?'—':`${format(kie.known)}${kie.unknown?` · ${kie.unknown} 笔待确认`:''}${kie.ambiguous?` · ${kie.ambiguous} 笔未归属`:''}`;

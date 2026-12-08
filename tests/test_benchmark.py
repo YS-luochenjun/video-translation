@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from video_localizer.benchmark import timing, seconds, costs, describe
-from video_localizer.ledger import Ledger
+from video_localizer.ledger import Ledger, digest
 
 START = '2026-11-01T00:00:00Z'
 RECEIVED = '2026-11-01T01:00:00Z'
@@ -85,6 +85,72 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(report['pending_samples'], 0)
         self.assertEqual(report['stopped_samples'], 1)
         self.assertEqual(report['cohorts'], [])
+
+    def test_first_source_hash_keeps_sample_and_original_activity(self):
+        self.enable()
+        received, verified, completed = self.req(), self.req(), self.req(end=END)
+        received['scope'][0]['source_sha256'] = None
+        for request in (received, verified, completed):
+            request['content_version'] = 'same-version'
+            request['scope_id'] = digest([request['content_version'], request['scope']])
+
+        self.sync([received], at='2026-11-01T01:00:30Z')
+        with self.ledger.connection(True) as db:
+            self.ledger.event(db, 'start', 'claim', {'scope_id': received['scope_id']},
+                              'new', occurred='2026-11-01T01:01:00Z')
+            self.ledger.event(db, 'wait', 'block', {'scope_id': received['scope_id']},
+                              'new', occurred='2026-11-01T01:02:00Z')
+
+        self.sync([verified], self.tasks()[:1], at='2026-11-01T01:03:00Z')
+        pending = self.ledger.benchmark(at=LATER)
+        self.assertEqual(len(pending['samples']), 1)
+        self.assertEqual(pending['pending_samples'], 1)
+        self.assertEqual(pending['stopped_samples'], 0)
+        with self.ledger.connection(True) as db:
+            self.ledger.event(db, 'continue', 'resume', {'scope_id': verified['scope_id']},
+                              'new', occurred='2026-11-01T01:04:00Z')
+
+        self.sync([completed], self.tasks())
+        report = Ledger(self.root).benchmark(at=LATER)
+        self.assertEqual(len(report['samples']), 1)
+        self.assertEqual(report['completed_samples'], 1)
+        sample = report['samples'][0]
+        self.assertEqual(sample['enrolled_at'], '2026-11-01T01:00:30Z')
+        self.assertEqual(sample['timing']['first_production_span_seconds'], 540)
+        self.assertEqual(sample['timing']['recorded_first_wait_seconds'], 120)
+        self.assertEqual(sample['first_output']['at'], END)
+        self.assertTrue(sample['first_output']['quality_evidence_complete'])
+        self.assertEqual(sample['first_output']['quality_pass_count'], 0)
+        self.sync([completed], self.tasks('pass'))
+        self.assertEqual(self.ledger.benchmark(at=LATER)['samples'][0]['first_output'], sample['first_output'])
+
+    def test_verified_scope_stops_tracking_on_actual_changes(self):
+        self.enable()
+        for field, value in (
+            ('source_sha256', 'b'*64), ('targets', ['es', 'fr']),
+            ('video_id', 'different-slot'), ('content_version', 'different-version'),
+        ):
+            with self.subTest(field=field):
+                original = self.req(name=field)
+                original['content_version'] = 'same-version'
+                if field != 'source_sha256':
+                    original['scope'][0]['source_sha256'] = None
+                original['scope_id'] = digest([original['content_version'], original['scope']])
+                self.sync([original])
+                changed = self.req(name=field, end=END)
+                changed['content_version'] = original['content_version']
+                if field == 'content_version':
+                    changed[field] = value
+                else:
+                    changed['scope'][0][field] = value
+                changed['scope_id'] = digest([changed['content_version'], changed['scope']])
+                self.sync([changed])
+                report = self.ledger.benchmark(at=LATER)
+                samples = [sample for sample in report['samples'] if sample['code'] == field]
+                self.assertEqual(len(samples), 1)
+                self.assertTrue(samples[0]['scope_changed'])
+                self.assertEqual(samples[0]['scope_id'], original['scope_id'])
+                self.assertIsNone(samples[0]['first_output'])
 
     def event(self, kind, at, **data):
         return {'id': str(at)+kind, 'kind': kind, 'occurred_at': at, 'recorded_at': at, 'data': data}

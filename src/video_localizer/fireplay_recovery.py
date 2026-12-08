@@ -49,7 +49,18 @@ def revision_rounds(run, default):
 
 def provider_retry(grants_by_job, job):
     grant = grants_by_job.get(job.get('id'))
-    if not grant or job.get('state') not in ('fail', 'failed', 'ambiguous'):
+    if not grant:
+        return None
+    if job.get('state') == 'response_invalid':
+        from .model_tasks import TTS_MODELS
+        from .tts_recovery import _settled_invalid_audio
+
+        if (job.get('kind') == 'audio_task' and job.get('model') in TTS_MODELS
+                and job.get('error') == 'tts_audio_too_short'
+                and _settled_invalid_audio(job)):
+            return grant
+        return None
+    if job.get('state') not in ('fail', 'failed', 'ambiguous'):
         return None
     error = str(job.get('error', '')).lower()
     transient_codes = {'408', '425', '429', '500', '502', '503', '504', '524'}

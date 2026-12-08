@@ -60,9 +60,15 @@ def require_remote_task(model, root=None, run=None, authorization=None):
         authorize(model, run, authorization)
         return
     current = policy(root or (Path(run).resolve().parent.parent if run is not None else None))
-    if model in (current['video'], current['tts']):
+    require(model not in current.get('tts_paused', []),
+            f'New {model} TTS submissions are paused. Use tts-packet for the current request model.')
+    if model == current['video'] or (model == current['tts'] and not authorization):
         return
     tts_alternatives = {route['model'] for route in current['tts_recovery']['fallbacks']}
+    if model in tts_alternatives and run is not None and not authorization:
+        from .budgets import tts_request_model
+        if tts_request_model(run) == model:
+            return
     require(model in tts_alternatives
             and run is not None and authorization,
             f'New remote tasks use {current["video"]} for video or {current["tts"]} for TTS; '

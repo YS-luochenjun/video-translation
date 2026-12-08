@@ -111,6 +111,7 @@ def replace_rejected_upload(path, old, value, grant, root):
     for index, prior, replacement in replacements:
         result['packages'][index - 1] = replacement
     result['operations'].pop(key)
+    result['operations'].pop(f'reuse-{number}', None)
     result.setdefault('transport_history', []).append({
         'prior_outbox': str(archive.relative_to(root)), 'prior_outbox_sha256': digest,
         'prior_operation': operation, 'prior_package': previous,

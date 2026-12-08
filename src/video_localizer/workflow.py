@@ -5,6 +5,7 @@ import shutil
 import time
 import math
 from pathlib import Path
+from time import monotonic
 from .text_restoration import review_template as restoration_review_template
 
 from . import audio as audio_tools, captions, media, source_state
@@ -15,6 +16,9 @@ from .kie import ApiError, KieClient, download, result_urls
 from .retry_activity import observed_job
 from .knowledge import context_for, retrieve, source_references
 from .knowledge_advisories import retrieve as advisory_retrieve
+
+
+AUDIO_REVIEW_UPLOAD_MAX_AGE_SECONDS = 5 * 60
 
 
 def verified_source(run):
@@ -152,7 +156,8 @@ def execution_limits(run):
 
 @guarded
 def analyze_audio(run, client=None, candidate=False, model=None, transcribe_only=False, voice_review=False,
-                  retry_upload=False, model_authorization=None, retry_authorization=None, review_candidate=None):
+                  retry_upload=False, model_authorization=None, retry_authorization=None, review_candidate=None,
+                  *, review_uploads=None):
     """One journaled multimodal audio analysis; never infer speech from the video captions."""
     import json
     from .kie import AUDIO_MODELS
@@ -331,7 +336,18 @@ def analyze_audio(run, client=None, candidate=False, model=None, transcribe_only
             job['batch_budget'] = reserve(run, digest, estimate)
         observed_job(journal, job)
         try:
-            urls = [client.upload(path) for path in tracks]
+            if review_uploads is None:
+                urls = [client.upload(path) for path in tracks]
+            else:
+                upload_key = (descriptor['audio_sha256'], descriptor['candidate_audio_sha256'])
+                now = monotonic()
+                cached = review_uploads.get(upload_key)
+                job['reused_audio_uploads'] = cached is not None and now < cached[0]
+                if job['reused_audio_uploads']:
+                    urls = cached[1]
+                else:
+                    urls = [client.upload(path) for path in tracks]
+                    review_uploads[upload_key] = (now + AUDIO_REVIEW_UPLOAD_MAX_AGE_SECONDS, urls)
             job["state"] = "submitting"
             write_json(journal, job)
             alternative = ({'run': run, 'model_authorization': model_authorization}
@@ -973,7 +989,8 @@ def _production_poll(run, job_id, wait_seconds, client, pending_only=False):
     hint = recorded_fallback_hint(run, job)
     if hint:
         receipt = {key: job.get(key) for key in ('id', 'state', 'task_id', 'credits_consumed',
-                                                 'provider_code', 'provider_error', 'error')}
+                                                 'provider_code', 'provider_error', 'error',
+                                                 'provider_state', 'result', 'result_manifest')}
         return advance_tts_fallback(run, {**receipt, 'tts_fallback': hint}, client)
     client = client or KieClient()
     receipt = _poll_job(run, job_id, wait_seconds, client, pending_only=pending_only)
@@ -1050,9 +1067,12 @@ def _poll_job(run, job_id, wait_seconds, client, *, pending_only=False):
                     job["result"] = destination.relative_to(run).as_posix()
                     job["result_sha256"] = file_hash(destination)
             observed_job(path, job)
-            if job["state"] in ("success", "fail", "failed") or time.monotonic() >= deadline:
+            if job["state"] in ("success", "fail", "failed", "response_invalid") or time.monotonic() >= deadline:
                 receipt = {key: job.get(key) for key in receipt_keys}
-                if job['state'] in ('fail', 'failed'):
+                if job['state'] == 'response_invalid':
+                    receipt.update(error=job['error'], provider_state=job['provider_state'],
+                                   result_manifest=job['result_manifest'])
+                if job['state'] in ('fail', 'failed', 'response_invalid'):
                     from .tts_recovery import tts_recovery_model
                     request_path = run / "inputs/request.json"
                     locale = read_json(request_path).get("target_language") if request_path.is_file() else None

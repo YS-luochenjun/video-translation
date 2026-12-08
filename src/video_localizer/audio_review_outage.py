@@ -79,10 +79,11 @@ def review_with_fallback(run, review_candidate=None):
     candidate = review_candidate if review_candidate is not None else read_json(run / 'outputs/candidate.json')
     authorization = policy(run.parent.parent)['audio_analysis_recovery']['outage_delivery']
     attempts = []
+    review_uploads = {}
     for model in (selected('audio_analysis'), audio_recovery_route('comparative_audio_review')['model']):
         try:
             extra = {'review_candidate': review_candidate} if review_candidate is not None else {}
-            result = workflow.analyze_audio(run, candidate=True, model=model, **extra)
+            result = workflow.analyze_audio(run, candidate=True, model=model, review_uploads=review_uploads, **extra)
         except ApiError:
             jobs = [read_json(path) for path in (run / 'jobs').glob('*.json')]
             matching = [job for job in jobs if job.get('kind') == 'audio_review'
@@ -98,6 +99,10 @@ def review_with_fallback(run, review_candidate=None):
         attempts.append({'model': model, **result})
         if not unavailable:
             return {**result, 'review_attempts': attempts}
+        error = (job.get('error') or '').lower()
+        if (unavailable['provider_code'] == 'media_unavailable' or _media_access_failure(error)
+                or 'expired' in error or 'failed to get the file information' in error):
+            review_uploads.clear()
     return {'state': 'remote_review_unavailable', 'semantic_review_passed': False,
             'review_attempts': attempts,
             'next_action': 'Continue the remaining visual and technical checks, then run finalize with remote_audio_review_outage=true using the existing complete TTS'}

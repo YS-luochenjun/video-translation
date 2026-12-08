@@ -38,7 +38,8 @@ class AuthorizedElevenTests(unittest.TestCase):
     def test_no_implicit_model_fallback_or_network(self):
         client = KieClient(key='fixture')
         with patch.object(client, '_request') as network:
-            with self.assertRaises(WorkflowError): client.create(self.payload)
+            with self.assertRaises(WorkflowError):
+                client.create({**self.payload, 'model': model_tasks.ELEVENLABS_V2})
             network.assert_not_called()
 
     def test_explicit_matching_grant_is_accepted_and_changed_scope_is_rejected(self):

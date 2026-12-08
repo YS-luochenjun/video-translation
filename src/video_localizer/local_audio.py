@@ -1,7 +1,7 @@
 """Existing narration mixer, promoted to a resumable project capability."""
 import wave
 import numpy as np
-from . import captions, media, workflow
+from . import audio, captions, media, workflow
 from .common import WorkflowError, file_hash, guarded, inside, object_hash, read_json, require, require_number, write_json
 
 
@@ -403,7 +403,11 @@ def mix(run):
     result=bed.copy();records=[];affected=blend > 0
     for i,line in enumerate(plan['lines'],1):
         voice=inside(run,line['voice']['path']);require(file_hash(voice)==line['voice']['sha256'],'Voice take changed')
-        raw,vrate=pcm(voice);env=np.max(np.abs(raw),axis=1)
+        raw,vrate=pcm(voice)
+        require(len(raw) > 0, f'Empty voice take for {line["id"]}')
+        require(not audio.obviously_short_speech(line['target_text'], len(raw)/vrate),
+                f'Voice take too short for {line["id"]}')
+        env=np.max(np.abs(raw),axis=1)
         active=np.flatnonzero(env>max(.002,float(np.max(env))*.012))
         require(len(active)>0,'Silent voice take')
         first=max(0,int(active[0])-round(.035*vrate));last=min(len(raw),int(active[-1])+round(.055*vrate))

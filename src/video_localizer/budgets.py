@@ -252,8 +252,14 @@ def amend_limit(scope, limit, authorization_ref, source_quote, root=ROOT, target
 
 def for_source(source_sha, root=ROOT):
     index = _index(root)
-    require(source_sha in index['sources'], 'No request budget: host must register the real user request with budget-open; new runs do not create credit')
-    record = read_json(_record(root, index['sources'][source_sha]))
+    scope = index['sources'].get(source_sha)
+    if scope is None:
+        scoped = {mapping[source_sha] for mapping in index.get('requirement_sources', {}).values()
+                  if source_sha in mapping}
+        require(len(scoped) == 1,
+                'No request budget: host must register the real user request with budget-open; new runs do not create credit')
+        scope = next(iter(scoped))
+    record = read_json(_record(root, scope))
     require(record['state'] == 'open', 'Request budget is closed')
     return record
 
@@ -302,6 +308,12 @@ def _run_source(run):
     return meta['source_sha256']
 
 
+def _source_budget_scope(index, run, source_sha):
+    provenance = run / 'inputs/fireplay.json'
+    code = read_json(provenance).get('code') if provenance.exists() else None
+    return index['requirement_sources'].get(code, {}).get(source_sha) or index['sources'].get(source_sha)
+
+
 def bind(run, parent_run=None):
     run = Path(run).resolve()
     root = run.parent.parent
@@ -326,15 +338,11 @@ def bind(run, parent_run=None):
             source_index = index['requirement_sources'].setdefault(parent_record['scope_requirement'], {}) if parent_record.get('scope_requirement') else index['sources']
             require(sha not in source_index or source_index[sha] == scope, 'Source already belongs to another request')
         else:
-            provenance = run / 'inputs/fireplay.json'
-            code = read_json(provenance).get('code') if provenance.exists() else None
-            scoped = index['requirement_sources'].get(code, {})
-            source_index = scoped if sha in scoped else index['sources']
-            require(sha in source_index, 'Unbound paid run: budget-open for the human request or budget-bind --parent-run for a derived clip')
-            scope = source_index[sha]
+            scope = _source_budget_scope(index, run, sha)
+            require(scope, 'Unbound paid run: budget-open for the human request or budget-bind --parent-run for a derived clip')
         record = read_json(_record(root, scope))
-        if record.get('scope_requirement'):
-            source_index = index['requirement_sources'].setdefault(record['scope_requirement'], {})
+        requirement = record.get('scope_requirement')
+        source_index = index['requirement_sources'].setdefault(requirement, {}) if requirement else index['sources']
         require(record['state'] == 'open', 'Request budget is closed')
         if record.get('budget_basis', {}).get('policy') == 'per_target_language':
             require_targets(record, [read_json(run / 'inputs/request.json')['target_language']], root)
@@ -385,7 +393,7 @@ def _refresh(record, root):
                 receipts[receipt] = key
 
 
-def reserve(run, job_id, estimate):
+def reserve(run, job_id, estimate, *, tts_model=None):
     require_number(estimate, 'request reservation', minimum=.001)
     require(re.fullmatch(r'[a-f0-9]{64}', job_id), 'Invalid request job id')
     record = bind(run)
@@ -397,12 +405,37 @@ def reserve(run, job_id, estimate):
         require(job_id not in record['reservations'], 'Identical request already reserved/submitted in another run; reuse/reconcile its original job')
         total = sum(row['reserved_credits'] for row in record['reservations'].values())
         require(total + estimate <= record['credit_limit'], 'Whole-request credit budget reached; new runs, batches and revisions share this limit')
+        if tts_model:
+            require(_tts_route(root, record) == tts_model, 'TTS model differs from the request budget route')
+            record['tts_model'] = tts_model
         record['reservations'][job_id] = {'run': Path(run).name, 'job': job_id, 'estimate': estimate,
                 'reserved_credits': estimate, 'actual_credits': None, 'state': 'reserved', 'created_at': utc_now()}
         write_json(_record(root, record['id']), record)
     permit = {'root': str(root), 'scope': record['id'], 'job': job_id}
     _permit.set(permit)
     return {'request_budget': record['id'], 'credit_limit': record['credit_limit']}
+
+
+def _tts_route(root, record):
+    from .model_routing import policy
+    routing = policy(root)
+    pinned = record.get('tts_model')
+    return pinned if pinned and pinned not in routing.get('tts_paused', []) else routing['tts']
+
+
+def tts_request_model(run):
+    run = Path(run).resolve()
+    root = run.parent.parent
+    index = _index(root)
+    source_sha = read_json(run / 'run.json')['source_sha256']
+    entry = index['runs'].get(run.name)
+    if entry:
+        require(entry['source_sha256'] == source_sha, 'Run identity was reused for another source')
+        scope = entry['scope']
+    else:
+        scope = _source_budget_scope(index, run, source_sha)
+    record = read_json(_record(root, scope)) if scope else {}
+    return _tts_route(root, record)
 
 
 def resume_undispatched(run, job_id):

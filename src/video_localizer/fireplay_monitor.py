@@ -79,7 +79,7 @@ def _time(value):
         return None
 
 
-def _platform_rejected(record, state):
+def _latest_platform_row(record, state):
     saved = record.get('snapshot', {}).get('row', {})
     tracked = state['requirements'].get(record['requirement_id'], {}).get('row', {})
     saved_at = _time(saved.get('updatedAt'))
@@ -87,7 +87,11 @@ def _platform_rejected(record, state):
     if (tracked.get('id') == record['requirement_id'] and tracked.get('code') == record['code']
             and (saved_at is None or (tracked_at is not None and tracked_at >= saved_at))):
         saved = tracked
-    return saved.get('status') in {'rejected', 'ai_rejected'}
+    return saved
+
+
+def _platform_rejected(record, state):
+    return _latest_platform_row(record, state).get('status') in {'rejected', 'ai_rejected'}
 
 
 def _summary_version(row):
@@ -234,6 +238,7 @@ def scan(spec=None, root=ROOT):
         require(activation is not None, 'Monitor activation needs a real timezone-aware timestamp')
         codes = {}
         for row in rows:
+            row = fireplay.local_requirement_row(row)
             code = row.get('code')
             require(not code or code not in codes, 'Duplicate code with different IDs; refresh before dispatch')
             codes[code] = row['id']
@@ -269,7 +274,7 @@ def scan(spec=None, root=ROOT):
                     fresh.append(code)
                 elif not first:
                     entry.update(state='newly_visible_old', reason='Creation predates activation; no automatic historical backlog')
-            elif entry['state'] == 'excluded' or not _matches(previous['row'], config):
+            elif entry['state'] in ('excluded', 'unsupported_code') or not _matches(previous['row'], config):
                 entry.update(state='needs_review', reason='new_assignment_in_scope')
                 fresh.append(code)
             elif entry['state'] == 'not_eligible' and (_time(row.get('createdAt')) or 0) >= activation:
@@ -812,7 +817,7 @@ def completion_watch_status(followup_items, root=ROOT):
             'discovery_automation_action': 'keep_active', 'automatic_approval': False}
 
 
-def _dispatch_candidate(root, packet):
+def _dispatch_candidate(root, packet, state):
     from .fireplay_submission import coverage
     path = Path(root) / 'state/fireplay' / fireplay._code(packet['code']) / 'request.json'
     if not path.exists():
@@ -821,6 +826,12 @@ def _dispatch_candidate(root, packet):
     if record.get('blockers') or record.get('requirement_id') != packet['id']:
         return None
     chat = record.get('chat', {})
+    platform_status = _latest_platform_row(record, state).get('status')
+    has_owner = any(owner.get('state') == 'ready' and owner.get('threadId')
+                    for owner in [chat, *(video.get('chat', {}) for video in record['videos'])])
+    owned_queue = platform_status == 'in_progress' and has_owner and len(record['videos']) > 1
+    packet = {**packet, 'platform_status': platform_status,
+              'queue_scope': 'owned' if owned_queue else 'intake_candidate'}
     split = record.get('thread_policy') == 'one_chat_per_source_video_all_locales' or not chat
     if not split:
         return packet if chat.get('state') != 'ready' else None
@@ -843,7 +854,7 @@ def dispatch_queue(root=ROOT, *, config=None, state=None):
                 or row.get('status') in {'rejected', 'ai_rejected'}):
             continue
         packet = {key: row.get(key) for key in ('id', 'code', 'priority', 'title', 'deptName', 'createdAt', 'updatedAt')}
-        candidate = _dispatch_candidate(root, {**packet, 'state': entry['state'], 'reason': entry.get('reason')})
+        candidate = _dispatch_candidate(root, {**packet, 'state': entry['state'], 'reason': entry.get('reason')}, state)
         if candidate:
             queue.append(candidate)
     return _ordered(queue)

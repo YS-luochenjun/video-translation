@@ -192,6 +192,14 @@ class Ledger:
                     historical = {'started_at': task['created_at'], 'finished_at': task['first_complete_at']}
                 if historical:
                     task['first_timing'] = historical
+                version_times = dict(previous.get('production_versions', {})) if previous.get('source_sha256') == task.get('source_sha256') else {}
+                for version in [*(previous.get('versions', []) if previous.get('source_sha256') == task.get('source_sha256') else []),
+                                *task.get('versions', [])]:
+                    video_hash, completed = version.get('sha256'), stamp(version.get('at'))
+                    if video_hash and completed and (video_hash not in version_times or seconds(completed) < seconds(version_times[video_hash])):
+                        version_times[video_hash] = completed
+                if version_times:
+                    task['production_versions'] = version_times
                 db.execute('INSERT OR REPLACE INTO tasks VALUES(?,?,?,?,?)',
                            (task['id'], task['requirement_id'], task['video_id'], task['locale'], packed(task)))
             present = {r['id'] for r in requirements}
@@ -550,26 +558,49 @@ class Ledger:
         today = datetime.fromtimestamp(clock, zone).date()
         first_day = start or (today - timedelta(days=recent_days - 1))
         counts = {first_day + timedelta(days=offset): 0 for offset in range((today - first_day).days + 1)}
-        targets = {}
+        targets, reuses = {}, {}
         for row in rows:
             if not row.get('countable'):
                 continue
-            reused = {(item['video_id'], item['locale']) for item in row.get('reuses', [])}
             earliest = seconds(row.get('platform_created_at')) if row.get('origin') == 'fireplay' else None
             targets[row['id']] = {(video['video_id'], locale): (video.get('source_sha256'), earliest)
-                                  for video in row['scope'] for locale in video['targets']
-                                  if (video['video_id'], locale) not in reused}
+                                  for video in row['scope'] for locale in video['targets']}
+            for item in row.get('reuses', []):
+                key = (row['id'], item['video_id'], item['locale'])
+                if key[1:] in targets[row['id']]:
+                    reuses[key] = item
+
+        def count_completed(completed, earliest):
+            if completed is None or completed > clock or (earliest is not None and completed < earliest):
+                return
+            day = datetime.fromtimestamp(completed, zone).date()
+            if day in counts:
+                counts[day] += 1
+
         for task in self.task_rows():
             target = targets.get(task['requirement_id'], {}).get((task['video_id'], task['locale']))
             if target is None or task.get('source_sha256') != target[0]:
                 continue
+            key = (task['requirement_id'], task['video_id'], task['locale'])
+            versions = {video_hash: seconds(at) for video_hash, at in task.get('production_versions', {}).items()}
+            for version in task.get('versions', []):
+                completed = seconds(version.get('at'))
+                video_hash = version.get('sha256')
+                if video_hash and completed is not None:
+                    versions[video_hash] = min(completed, versions.get(video_hash) or completed)
+            reuse = reuses.get(key)
+            if reuse and reuse.get('sha256') in versions:
+                reuses.pop(key)
+            for completed in versions.values():
+                count_completed(completed, target[1])
             candidates = [seconds(task.get('first_complete_at')), seconds((task.get('first_timing') or {}).get('finished_at'))]
             completed = min((value for value in candidates if value is not None), default=None)
-            if completed is None or completed > clock or (target[1] is not None and completed < target[1]):
-                continue
-            day = datetime.fromtimestamp(completed, zone).date()
-            if day in counts:
-                counts[day] += 1
+            first_version = min((at for at in versions.values() if at is not None), default=None)
+            if completed is not None and (first_version is None or
+                    datetime.fromtimestamp(completed, zone).date() < datetime.fromtimestamp(first_version, zone).date()):
+                count_completed(completed, target[1])
+        for (requirement, video, locale), reuse in reuses.items():
+            count_completed(seconds(reuse.get('completed_at')), targets[requirement][video, locale][1])
         return {'timezone': zone.key, 'days': [{'date': day.isoformat(), 'count': count}
                                                for day, count in reversed(list(counts.items()))]}
 

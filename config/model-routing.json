@@ -45,14 +45,20 @@
     ]
   },
   "separation": "uvr-inst-hq3",
-  "tts": "google/gemini-3-8-flash-tts",
+  "tts": "elevenlabs/text-to-dialogue-v3",
+  "tts_paused": ["google/gemini-3-8-flash-tts"],
+  "tts_route_authority": {
+    "authority": "user",
+    "date": "2026-12-02",
+    "source_quote": "如果是，请你就先不要使用它了。"
+  },
   "tts_recovery": {
     "transient_provider_codes": ["500", "502", "503", "504", "524"],
     "explicit_submission_rejections": [
       "KIE code 422: invalid decr count",
       "KIE code 429: Your call frequency is too high. Please try again later."
     ],
-    "selection": "Use Gemini Flash first, then the next compatible backup after a settled zero-credit transient failure or a recorded explicit submission rejection without a task ID. Keep unknown billing reserved and verify the rejected request against its ledger dispatch before switching models. Reconcile ambiguous or active overlapping tasks. Both backups use the same KIE gateway and ElevenLabs provider.",
+    "selection": "Pin ElevenLabs Dialogue V3 for the whole request. Existing Gemini tasks retain receipt-bound recovery through the next compatible route, with unknown billing reserved and explicit rejections checked against the ledger. New primary jobs do not switch model per line.",
     "authority": "user",
     "authorization_ref": "user-consolidate-kie-tts-routes-20261125",
     "source_quote": "请你选择2-3个tts就好，1个主要两个作为失败链接后的备选。",

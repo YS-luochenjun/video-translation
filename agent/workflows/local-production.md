@@ -4,7 +4,7 @@
 
 ## 声音与图片
 
-新配音统一使用 `tts-packet → model-task` 的 Gemini TTS。`local-tts` 只核验和复用已有完整声音，不产生新 Piper 推理；缺失或改稿时使用当前配音入口。模型、旧声音和用户素材不在本次策略切换中删除。
+新配音使用 `tts-packet → model-task` 与[需求固定配音路线](../integrations/kie.md)。`local-tts` 核验和复用已有完整声音。缺失或改稿时使用当前配音入口。
 
 图片直接交给 Codex，使用 `codex-packet --stage image → codex-result`，遵循 [模型分工](../contracts/model-routing.md)。实际混音、字幕时间和成片审查继续使用原有合同。
 

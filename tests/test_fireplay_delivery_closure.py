@@ -59,7 +59,8 @@ class DeliveryClosureTests(unittest.TestCase):
         self.best(assessment)
         item = spec['packages'][0]
         publication.review(fixtures.CODE, {'package': item['package'], 'assessment': assessment}, self.root)
-        spec.update(packages=[item], partial=True)
+        spec.update(packages=[item], partial=True, partial_reason={
+            'kind': 'independent_blocker', 'detail': 'Other fixture packages have no release decision'})
         box = fireplay.prepare_return(fixtures.CODE, spec, self.root)
         movie = self.root / box['packages'][0]['file']
         with patch('video_localizer.common.file_hash', wraps=file_hash) as digest:

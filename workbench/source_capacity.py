@@ -26,6 +26,8 @@ def project_capacity(root):
     allocated = Counter(requirement_id for requirement_id, _ in active)
     queue = {'ready': 0, 'waiting': 0, 'preparing': 0, 'legacy_requirements': 0, 'sources': []}
     for entry in candidates:
+        if entry.get('queue_scope') != 'owned':
+            continue
         if 'sources' not in entry:
             queue['legacy_requirements'] += 1
             continue

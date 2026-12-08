@@ -100,10 +100,10 @@ def binding(run):
     return path
 
 
-def reserve(run, job_id, estimate):
+def reserve(run, job_id, estimate, **options):
     from . import budgets
     gate(run)
-    return budgets.reserve(run, job_id, estimate)
+    return budgets.reserve(run, job_id, estimate, **options)
 
 
 def sync(run):

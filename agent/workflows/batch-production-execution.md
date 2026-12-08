@@ -12,7 +12,7 @@
 
 1. 先对代表run执行analyze/context，建立真实inventory，使用已有source-save/source-find缓存原片观察。缓存不复制目标译文或验收。
 2. 按原流程准备无字底片、音轨和字层。底片必须过原有prepared-video门禁。同源资产用交付库恢复/绑定，或 `reuse-neutral TARGET --from-run SOURCE --source-shot ID --target-shot ID` 复用同一源时间段的已审无字底片。它复制独立证据并校验哈希、质量异议与原评审；不重新编码，不复制目标语言译稿/音轨/成片审核。绑定后重建目标plan。
-3. 从定稿 `speech_segments` 用 `tts-packet` 生成源绑定请求，可用 `--speech-ids id1 id2` 选择有序子集。按 [KIE 配音切换流程](../integrations/kie.md) 预选备用声线，提交后用制作 `poll` 接续主备任务。听感、语义覆盖和混音后对齐必做。
+3. 从定稿 `speech_segments` 用 `tts-packet` 生成源绑定请求，可用 `--speech-ids id1 id2` 选择有序子集。按 [KIE 配音流程](../integrations/kie.md) 使用同一需求模型及经核验声线，用制作 `poll` 接续原任务。听感、语义覆盖和混音后对齐必做。
    批量组合备用分句或使用自定义合成时，先在 doctor 验证的执行器上实际跑一语的短链路（备用音频解码、拼接/混音与字幕试渲染）。FFmpeg 过滤器中的小数秒写完整，例如 `pad_dur=0.22`，不要用 `.22`。一个语种出现共用参数错误时先修共用步骤并通过短测，再恢复其他语种；不要把同一错误广播到全批，也不要重发已成功的配音任务。
 4. `production RUN` 串联计划、渲染、原尺寸视觉对照、抽证据、quality。新视觉证据默认pending；按[视觉门禁](visual-review.md)完成逐实例观察以及整片/字幕实际观测后重跑。缺inventory或实际评审时暂停对应阶段，立即补齐清单或评审，再继续该步骤；其他可执行工作同时推进。加 `--deliver` 交付通过者，已有实际finalization规格时按最终输出合同交付最佳完整版本，保留delivered_with_issues。现有build_repair_master、mix_localized_narration、OCR/ASR和分离脚本继续共用。
 5. 扩语种前执行 `work-packet RUN --stage neutral`，按 stage_focus 在整幅原片、底片和代表译片上核对困难时段，尤其看原文字框外的效果和非文字区域。代表性困难镜头优先选最影响广告信息或观看的实例，并在正常播放中检查相邻切镜和次要菜单。严格模式仍需实际代表片评审后执行 `batch-approve demo`。快速模式在代表片已经形成完整、可解码的 best-available 输出且没有有效严重质量阻断时，系统自动记录带限制的放行证据并继续其他语种，不把它写成听审通过或用户验收。

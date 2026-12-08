@@ -5,6 +5,7 @@ from pathlib import Path
 
 from store import clean
 from video_localizer.common import WorkflowError
+from video_localizer.fireplay import _verified_material_id
 from video_localizer.fireplay_submission import _canonical_materials, _held_material, completion_gate
 from video_localizer.ledger import Ledger, platform_completed, progress_state, stamp
 
@@ -130,6 +131,18 @@ def submission_evidence(store, path, request, platform):
         deferred = outbox.get('deferred_uploads', {})
         if not isinstance(packages, list) or not isinstance(operations, dict) or not isinstance(deferred, dict):
             continue
+        binding_dates = {}
+        history = outbox.get('binding_history', [])
+        for binding in [*(history if isinstance(history, list) else []), operations.get('bind')]:
+            if not isinstance(binding, dict) or binding.get('state') != 'verified':
+                continue
+            at = stamp(binding.get('verified_at'))
+            result = binding.get('result')
+            material_ids = result.get('material_ids') if isinstance(result, dict) else None
+            if at and isinstance(material_ids, list):
+                for material_id in material_ids:
+                    if isinstance(material_id, str):
+                        binding_dates[material_id] = min(at, binding_dates.get(material_id, at))
         if not whole_scope_verified:
             try:
                 binding = operations.get('bind', {})
@@ -156,11 +169,12 @@ def submission_evidence(store, path, request, platform):
             if (not item or locale in counted or locale in deferred or package.get('video_index') != index
                     or not isinstance(source, str) or not CODE.fullmatch(source)):
                 continue
-            imported = operations.get(f'import-{slot}')
-            result = imported.get('result') if isinstance(imported, dict) and imported.get('state') == 'verified' else None
-            if (package.get('sha256') == item['sha256'] and isinstance(result, dict)
-                    and result.get('material_id') == item['material_id']):
-                reuses.append({'video_id': f'video:{index}', 'locale': locale, 'source_requirement_code': source})
+            if (package.get('sha256') == item['sha256']
+                    and _verified_material_id(outbox, slot, require_readback=False) == item['material_id']):
+                completed = binding_dates.get(item['material_id'])
+                completed = completed or stamp(platform.get('first_verified_at') or platform.get('platform_read_at') or platform.get('checked_at'))
+                reuses.append({'video_id': f'video:{index}', 'locale': locale, 'source_requirement_code': source,
+                               'sha256': item['sha256'], 'completed_at': completed})
                 counted.add(locale)
     return items, reuses
 

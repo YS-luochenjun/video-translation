@@ -107,7 +107,7 @@ class HistoricalFireplayTests(unittest.TestCase):
             trace['searches']['youtube'] = {'arguments': arguments['youtube'], 'error': '120000ms timeout'}
         return fireplay_reuse.search(CODE, trace, root=self.root)
 
-    def capture(self, *, allowed=True, distinct_backup=False):
+    def capture(self, *, allowed=True, distinct_backup=False, youtube_name=None):
         search = self.search()
         translated = self.root / 'work/translated.mp4'
         media.ffmpeg(['-f', 'lavfi', '-i', 'color=red:s=160x288:d=1', '-f', 'lavfi', '-i',
@@ -118,6 +118,11 @@ class HistoricalFireplayTests(unittest.TestCase):
                                               'status': 'normal', 'storageStatus': 'r2',
                                               'fileSize': translated.stat().st_size,
                                               'md5': md5(translated.read_bytes(), usedforsecurity=False).hexdigest()}]}}
+        if youtube_name is not None:
+            material = detail['material']
+            material.update(name=youtube_name, tags=['es', 'crush', CODE], isPublic=False, sharedDeptId='test',
+                            designerIds=[], currentVideoUrl='https://youtu.be/Translated1')
+            material['resources'][0].update(url=material['currentVideoUrl'], youtubeVideoId='Translated1')
         if distinct_backup:
             resource = detail['material']['resources'][0]
             resource['fileSize'] -= 512
@@ -141,6 +146,7 @@ class HistoricalFireplayTests(unittest.TestCase):
 
     def prepare(self, package, partial=False):
         spec = {'packages': [package], 'partial': partial, 'upload_route': 'bytes',
+                'partial_reason': {'kind': 'independent_blocker', 'detail': 'No eligible audio for remaining fixture locales'},
                 'sharing_receipt': {'departments': [{'deptId': 'test', 'deptName': 'Test'}]},
                 'designer_receipt': {'member_directory': {
                     'members': [{'feishuUserId': 'test', 'username': '罗晨钧'}],
@@ -159,11 +165,28 @@ class HistoricalFireplayTests(unittest.TestCase):
             'success': True, 'material_imported': True, 'material_id': new_material,
             'name': arguments['name'], 'shared_dept_id': arguments['shared_dept_id'], 'is_public': False,
             'tags': arguments['tags']}]}, 'youtube_status': {'state': 'queued'}}, self.root)
+        self.accept_binding(bound_materials)
+
+    def accept_binding(self, bound_materials):
         binding = fireplay.dispatch(CODE, True, self.root)['operation']
         self.assertEqual(binding['arguments']['items'][0]['material_ids'], bound_materials)
-        fireplay.receipt(CODE, 'bind', {'response': {}, 'verification': {
-            'serverTime': utc_now(), 'items': [{'id': RID, 'materials': [{'id': item} for item in bound_materials]}]}},
-                         self.root)
+        materials = [{'id': item, **({'type': 'video', 'videoUrl': 'https://youtu.be/Translated1'}
+                                     if item == MID else {})} for item in bound_materials]
+        fireplay.receipt(CODE, binding['id'], {'response': {}, 'verification': self.binding_view(materials)}, self.root)
+
+    def binding_view(self, materials):
+        return {'view': 'delivery', 'serverTime': utc_now(), 'items': [{'id': RID, 'materials': materials}]}
+
+    def dispatch_direct_binding(self):
+        self.fixture_media()
+        self.register(['es'], dedicated=True)
+        captured = self.capture(youtube_name=f'es {CODE}')
+        package = fireplay_reuse.package(CODE, self.fixture_review(captured), root=self.root)
+        self.prepare(package)
+        read = fireplay.dispatch(CODE, True, self.root)['operation']
+        detail = read_json(self.root / package['package'] / 'evidence/material-detail.json')
+        fireplay.receipt(CODE, read['id'], {'response': detail}, self.root)
+        return fireplay.dispatch(CODE, True, self.root)['operation']
 
     def test_timeout_fallback_requires_the_exact_original_link(self):
         self.register()
@@ -497,7 +520,7 @@ class HistoricalFireplayTests(unittest.TestCase):
     def test_partial_reuse_only_creates_missing_locale_and_preserves_budget(self):
         self.fixture_media()
         self.register(dedicated=True)
-        captured = self.capture(distinct_backup=True)
+        captured = self.capture(distinct_backup=True, youtube_name=f'es {CODE}')
         self.assertEqual(captured['byte_identity']['verified_by'], 'md5')
         self.assertTrue(captured['byte_identity']['url'].endswith('/ingest.mp4'))
         self.assertNotEqual(captured['byte_identity']['bytes'], captured['resource']['fileSize'])
@@ -506,6 +529,7 @@ class HistoricalFireplayTests(unittest.TestCase):
         outbox = self.prepare(package, partial=True)
         self.assertEqual(outbox['pending_locales'], ['ko'])
         self.assertEqual(outbox['packages'][0]['historical_reuse']['old_material_id'], MID)
+        self.assertEqual(outbox['packages'][0]['direct_reuse']['youtube_video_id'], 'Translated1')
         report = self.search()
         fireplay_reuse.preflight(CODE, {'search_sha256s': [report['search_sha256']],
                                        'fallback': {'kind': 'lookup_incomplete', 'reason': 'Fixture only queried YouTube'}},
@@ -517,7 +541,15 @@ class HistoricalFireplayTests(unittest.TestCase):
         self.assertEqual(first['budget'], second['budget'])
         self.assertEqual(read_json(self.root / 'state/budgets' / (first['budget'] + '.json'))['credit_limit'], 120)
         self.assertFalse((self.root / 'runs' / f'{CODE}-01').exists())
-        self.accept_return(1, NEW_MATERIAL, [NEW_MATERIAL])
+        read = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual((read['id'], read['tool'], read['arguments']), ('reuse-1', 'material_detail', {'material_id': MID}))
+        detail = read_json(self.root / package['package'] / 'evidence/material-detail.json')
+        fireplay.receipt(CODE, read['id'], {'response': detail}, self.root)
+        self.assertEqual(fireplay.dispatch(CODE, True, self.root)['operation']['tool'], 'requirement_bind_materials')
+        self.assertEqual(fireplay.dispatch(CODE, True, self.root)['state'], 'needs_reconciliation')
+        self.accept_binding([MID])
+        saved = read_json(self.root / 'state/fireplay' / CODE / 'return-1.json')
+        self.assertEqual(set(saved['operations']), {'reuse-1', 'bind'})
         audit = fireplay_reuse_audit.audit(CODE, root=self.root)
         self.assertEqual(audit['sources'][0]['verified_skip_and_bind_locales'], ['es'])
         self.assertEqual(audit['outcomes'], {'partial_reuse': 1})
@@ -543,20 +575,21 @@ class HistoricalFireplayTests(unittest.TestCase):
                            'source_sha256': source_digest, 'target_language': 'ko', 'video_sha256': fresh_digest})
         self.prepare({'video_index': 1, 'locale': 'ko', 'package': folder.relative_to(self.root).as_posix()},
                      partial=True)
-        self.accept_return(2, SECOND_MATERIAL, [NEW_MATERIAL, SECOND_MATERIAL])
+        self.accept_return(2, SECOND_MATERIAL, [MID, SECOND_MATERIAL])
         self.assertTrue(fireplay_submission.close_delivery(CODE, self.root)['complete'])
 
     @unittest.skipUnless(media.tools_available(), 'FFmpeg and ffprobe required for real media fixtures')
     def test_complete_reuse_skips_production_and_verifies_new_binding(self):
         self.fixture_media()
         self.register(['es'], dedicated=True)
-        captured = self.capture()
+        captured = self.capture(youtube_name=f'es {OLD_CODE}')
         package = fireplay_reuse.package(CODE, self.fixture_review(captured), root=self.root)
         archived = library.find(file_hash(self.original), 'es', self.root)[0]
         self.assertEqual(archived['availability'], 'available')
         self.assertFalse(archived['production_eligible'])
         self.assertTrue((self.root / archived['presentation']).is_file())
-        self.prepare(package)
+        outbox = self.prepare(package)
+        self.assertNotIn('direct_reuse', outbox['packages'][0])
         result = fireplay_reuse.preflight(CODE, {}, root=self.root)
         self.assertEqual(result['prepared_reuse_locales'], ['es'])
         status = fireplay.start(CODE, AUTHORITY, root=self.root)
@@ -577,6 +610,83 @@ class HistoricalFireplayTests(unittest.TestCase):
         self.assertEqual(audit['sources_with_verified_skip_and_bind'], 0)
         write_json(return_path, outbox)
         self.assertTrue(fireplay_submission.close_delivery(CODE, self.root)['complete'])
+
+    @unittest.skipUnless(media.tools_available(), 'FFmpeg and ffprobe required for real media fixtures')
+    def test_direct_reuse_read_failure_falls_back_to_frozen_upload(self):
+        self.fixture_media()
+        self.register(['es'], dedicated=True)
+        captured = self.capture(youtube_name=f'es {CODE}')
+        package = fireplay_reuse.package(CODE, self.fixture_review(captured), root=self.root)
+        self.prepare(package)
+        read = fireplay.dispatch(CODE, True, self.root)['operation']
+        self.assertEqual(read['id'], 'reuse-1')
+        result = fireplay.receipt(CODE, read['id'], {'response': {'isError': True}}, self.root)
+        self.assertIn('fallback_reason', result['result'])
+        self.assertEqual(fireplay.dispatch(CODE, False, self.root)['operation']['id'], 'upload-1')
+        self.accept_return(1, NEW_MATERIAL, [NEW_MATERIAL])
+        self.assertTrue(fireplay_submission.close_delivery(CODE, self.root)['complete'])
+
+    @unittest.skipUnless(media.tools_available(), 'FFmpeg and ffprobe required for real media fixtures')
+    def test_direct_binding_and_completion_require_the_reviewed_youtube_video(self):
+        operation = self.dispatch_direct_binding()
+        changed = self.binding_view([{'id': MID, 'type': 'video', 'videoUrl': 'https://youtu.be/AnotherVid1'}])
+        missing_link = self.binding_view([{'id': MID, 'type': 'video'}])
+        for verification in (changed, missing_link):
+            with self.assertRaisesRegex(WorkflowError, 'reviewed YouTube video'):
+                fireplay.receipt(CODE, operation['id'], {'response': {}, 'verification': verification}, self.root)
+        self.assertFalse(fireplay.status(CODE, self.root)['completion_gate']['can_close'])
+        self.accept_binding([MID])
+        self.assertTrue(fireplay.status(CODE, self.root)['completion_gate']['can_close'])
+        refreshed = fireplay_submission.verify_completion(CODE, changed, self.root)
+        self.assertEqual(refreshed['missing'][0]['reason'], 'historical_youtube_video_mismatch')
+        self.assertFalse(fireplay.status(CODE, self.root)['completion_gate']['can_close'])
+
+    @unittest.skipUnless(media.tools_available(), 'FFmpeg and ffprobe required for real media fixtures')
+    def test_direct_binding_falls_back_only_after_explicit_rejection_and_fresh_absence(self):
+        operation = self.dispatch_direct_binding()
+        rejection = {'success': False, 'error': 'Material cannot be used'}
+        already_bound = self.binding_view([{'id': MID}])
+        stale = {**self.binding_view([]), 'serverTime': '2020-01-01T00:00:00Z'}
+        for response, verification in ((rejection, None), (rejection, already_bound), (rejection, stale),
+                                       ({**rejection, 'http_status': 502}, self.binding_view([])),
+                                       ({'success': False, 'error': 'Binding timed out'}, self.binding_view([]))):
+            spec = {'response': response}
+            if verification:
+                spec['verification'] = verification
+            with self.assertRaises(WorkflowError):
+                fireplay.receipt(CODE, operation['id'], spec, self.root)
+            self.assertEqual(fireplay.dispatch(CODE, False, self.root)['state'], 'needs_reconciliation')
+        rejection = {'results': [{'requirement_id': RID, 'success': False, 'error': 'Material cannot be used'}]}
+        result = fireplay.receipt(CODE, operation['id'], {
+            'response': rejection, 'verification': self.binding_view([])}, self.root)
+        self.assertEqual((result['state'], result['locales']), ('fallback_to_upload', ['es']))
+        self.assertEqual(fireplay.dispatch(CODE, False, self.root)['operation']['id'], 'upload-1')
+        self.accept_return(1, NEW_MATERIAL, [NEW_MATERIAL])
+        self.assertTrue(fireplay_submission.close_delivery(CODE, self.root)['complete'])
+        outbox = read_json(self.root / 'state/fireplay' / CODE / 'return-1.json')
+        self.assertEqual(outbox['binding_history'][0]['rejected_material_ids'], [MID])
+        self.assertNotEqual(outbox['operations']['bind']['id'], operation['id'])
+
+    def test_binding_rejection_only_falls_back_for_the_named_material_in_a_batch(self):
+        outbox = {'requirement_id': RID, 'packages': [
+            {'locale': 'es', 'direct_reuse': {'material_id': MID}},
+            {'locale': 'fr', 'direct_reuse': {'material_id': SECOND_MATERIAL}},
+        ], 'operations': {
+            'reuse-1': {'state': 'verified', 'result': {'material_id': MID}},
+            'reuse-2': {'state': 'verified', 'result': {'material_id': SECOND_MATERIAL}},
+        }}
+        operation = {'tool': 'requirement_bind_materials', 'dispatched_at': utc_now(),
+                     'arguments': {'items': [{'requirement_id': RID, 'material_ids': [MID, SECOND_MATERIAL]}]}}
+        outbox['operations']['bind'] = operation
+        rejection = {'success': False, 'error': 'Material cannot be used'}
+        spec = {'verification': self.binding_view([])}
+        observed = self.root / 'receipt.json'
+        self.assertIsNone(fireplay._bind_rejection_fallback(rejection, spec, outbox, operation, observed, self.root))
+        result = fireplay._bind_rejection_fallback(
+            {**rejection, 'materialId': MID}, spec, outbox, operation, observed, self.root)
+        self.assertEqual(result['locales'], ['es'])
+        self.assertEqual(fireplay._next_operation(outbox)[0], 'upload-1')
+        self.assertEqual(fireplay._verified_material_id(outbox, 2), SECOND_MATERIAL)
 
     @unittest.skipUnless(media.tools_available(), 'FFmpeg and ffprobe required for real media fixtures')
     def test_english_original_of_a_translated_input_goes_through_review_and_return(self):

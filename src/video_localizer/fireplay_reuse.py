@@ -9,7 +9,7 @@ from time import perf_counter
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
-from . import bundles, delivery_layout, fireplay, fireplay_reuse_index, languages, media
+from . import bundles, delivery_layout, fireplay, fireplay_reuse_index, fireplay_translation, languages, media
 from .common import ROOT, WorkflowError, file_hash, inside, lock, object_hash, read_json, require, require_number, utc_now, write_json
 from .fireplay_publication import publication_decision, require_clear
 
@@ -32,6 +32,12 @@ def is_linked_rework(record):
 
 def _require_reuse_allowed(record):
     require(not is_linked_rework(record), 'Linked rework cannot submit an unchanged historical video')
+
+
+def _require_lineage_clear(code, old_requirement_code, source_sha256, video_sha256, root):
+    require_clear(code, source_sha256, video_sha256, root)
+    if old_requirement_code:
+        require_clear(old_requirement_code, source_sha256, video_sha256, root)
 
 
 def _scope(record, video):
@@ -79,6 +85,145 @@ def _queries(video, material_usage=None, *, profile='full'):
         queries['keyword'] = {'keyword': video_id}
     return {kind: {'scope': 'all', 'view': 'summary', 'asset_type': 'video', 'limit': 20, **args}
             for kind, args in queries.items()}
+
+
+def _translation_lookup_query(video):
+    try:
+        return fireplay_translation.lookup_request(video)['arguments']
+    except WorkflowError:
+        return None
+
+
+def _translation_languages(value, root):
+    result = []
+    for key in value:
+        if not isinstance(key, str) or not key.strip():
+            continue
+        try:
+            locale = languages.resolve(key, root)['target_language']
+        except WorkflowError:
+            locale = key.strip()
+        if locale not in result:
+            result.append(locale)
+    return result
+
+
+def _translation_candidates(video, lookup, root):
+    """Turn the exact translation-group read into reviewable material candidates."""
+    if not lookup:
+        return []
+    report = fireplay_translation.lookup_receipt(
+        lookup.get('response', lookup), video['targets'], root)
+    return [{
+        'id': object_hash({
+            'origin': 'translation_group',
+            'translation_group_id': item['translation_group_id'],
+            'material_id': item['material_id'],
+            'locale': item['locale'],
+        }),
+        'origin': 'translation_group',
+        'translation_group_id': item['translation_group_id'],
+        'old_requirement_id': None,
+        'old_requirement_code': None,
+        'material_id': item['material_id'],
+        'name': item['name'],
+        'locales_from_tags': [item['locale']],
+        'tags': item['tags'],
+        'relations': {'translation_lookup': ['translation']},
+        'historical_brief': {},
+    } for item in report['target_candidates']]
+
+
+def _translation_anchor(trace):
+    lookup = trace.get('translation_lookup')
+    if not lookup:
+        return None
+    try:
+        return fireplay_translation.lookup_anchor(
+            lookup.get('response', lookup), trace.get('translation_group_id'))
+    except WorkflowError as error:
+        return {'state': 'explicit_required', 'reason': str(error)}
+
+
+def _translation_material_search_queries(video):
+    source = video.get('resolved') or {}
+    keyword = source.get('name') or source.get('title') or video.get('youtube_video_id')
+    if not keyword:
+        return []
+    return [{
+        'tool': 'material_list',
+        'arguments': {
+            'type': ['video'],
+            'languages': [locale],
+            'keyword': keyword,
+            'response_detail': 'summary',
+            'scope': 'all',
+        },
+    } for locale in video['targets']]
+
+
+def _translation_material_candidates(video, searches, root):
+    candidates = []
+    seen = set()
+    for entry in searches or []:
+        require(isinstance(entry, dict) and isinstance(entry.get('arguments'), dict),
+                'Translation material search needs its exact arguments')
+        if entry.get('error'):
+            continue
+        response = fireplay.payload(entry.get('response', {}))
+        items = response.get('items')
+        require(isinstance(items, list), 'Translation material search returned no item list')
+        requested = entry['arguments'].get('languages') or []
+        for material in items:
+            if not isinstance(material, dict) or not fireplay._uuid(material.get('id')):
+                continue
+            tags = material.get('tagNames') or material.get('tags') or []
+            locales = _tags(tags, root)
+            matched = [locale for locale in video['targets'] if locale in locales]
+            if requested:
+                matched = [locale for locale in matched if locale in requested]
+            for locale in matched:
+                key = material['id'], locale
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidate = {
+                    'origin': 'unassociated_translation',
+                    'translation_group_id': None,
+                    'needs_translation_binding': True,
+                    'old_requirement_id': None,
+                    'old_requirement_code': None,
+                    'material_id': material['id'],
+                    'name': material.get('name'),
+                    'locales_from_tags': [locale],
+                    'tags': tags,
+                    'relations': {'translation_material_search': ['language_tag']},
+                    'historical_brief': {},
+                }
+                candidates.append({'id': object_hash(candidate), **candidate})
+    return candidates
+
+
+def _translation_material_search_errors(video, searches):
+    expected = _translation_material_search_queries(video)
+    entries = searches or []
+    errors = []
+    if len(entries) != len(expected):
+        errors.append('translation_material_search_count')
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or not isinstance(entry.get('arguments'), dict):
+            errors.append(f'translation_material_search_{index + 1}_invalid')
+            continue
+        if index >= len(expected) or entry['arguments'] != expected[index]['arguments']:
+            errors.append(f'translation_material_search_{index + 1}_arguments')
+            continue
+        if entry.get('error'):
+            errors.append(f'translation_material_search_{index + 1}_error')
+            continue
+        response = fireplay.payload(entry.get('response', {}))
+        if not isinstance(response.get('items'), list):
+            errors.append(f'translation_material_search_{index + 1}_incomplete')
+    return errors
 
 
 def _tags(values, root):
@@ -330,18 +475,89 @@ def search(code, spec=None, index=1, root=ROOT, *, profile='full'):
                                   profile=profile, state='cached_no_match')
             return {**scope, **local, 'profile': profile, 'state': 'cached_no_match', 'queries': {},
                     'expires_at': expiry, 'search_sha256': digest}
-    result = {**scope, **local, 'profile': profile, 'targets': video['targets'], 'tool': 'requirement_list', 'queries': queries,
+    translation_query = _translation_lookup_query(video)
+    result = {**scope, **local, 'profile': profile, 'targets': video['targets'], 'tool': 'requirement_list',
+              'queries': queries, 'translation_lookup_query': (
+                  {'tool': 'material_translation_lookup', 'arguments': translation_query}
+                  if translation_query else None),
               'state': 'search_ready' if queries else 'no_search_identity'}
     if video.get('youtube_video_id'):
         result['material_usage_query'] = {'tool': 'material_query_youtube_usage',
                                           'arguments': {'urls': [f"https://youtu.be/{video['youtube_video_id']}"]}}
+    translation_candidates = _translation_candidates(
+        video, trace.get('translation_lookup'), root) if trace.get('translation_lookup') else []
+    if translation_query and trace.get('translation_material_searches') is None and not translation_candidates:
+        result['translation_material_search_queries'] = _translation_material_search_queries(video)
     if 'searches' not in trace:
+        translation_candidates = _translation_candidates(video, trace.get('translation_lookup'), root)
+        translation_candidates += _translation_material_candidates(
+            video, trace.get('translation_material_searches'), root)
+        if translation_candidates:
+            search_errors = _translation_material_search_errors(
+                video, trace.get('translation_material_searches'))
+            lookup_report = fireplay_translation.lookup_receipt(
+                trace['translation_lookup'].get('response', trace['translation_lookup']),
+                video['targets'], root) if trace.get('translation_lookup') else None
+            report = {'candidates': translation_candidates, 'historical_deliveries': [],
+                      'original_candidates': [], 'unread_requirement_ids': [],
+                      'unverified_delivery_requirement_ids': [], 'failed_or_truncated_searches': search_errors,
+                      'platform_selection': [], 'rejected_requirements': [],
+                      'translation_lookup': {
+                          'arguments': trace['translation_lookup'].get('arguments')
+                          if trace.get('translation_lookup') else None,
+                          'groups_checked': lookup_report['groups_checked'] if lookup_report else 0,
+                      },
+                      'translation_anchor': _translation_anchor(trace),
+                      'translation_material_search_queries': []}
+            digest = _save_search(code, scope, trace, report, root, profile=profile,
+                                 state='lookup_incomplete' if search_errors else 'translation_candidates')
+            return {**result, **report,
+                    'state': 'lookup_incomplete' if search_errors else 'translation_candidates',
+                    'search_sha256': digest}
+        if trace.get('translation_lookup') is not None and trace.get('translation_material_searches') is not None:
+            search_errors = _translation_material_search_errors(
+                video, trace.get('translation_material_searches'))
+            report = {'candidates': [], 'historical_deliveries': [], 'original_candidates': [],
+                      'unread_requirement_ids': [], 'unverified_delivery_requirement_ids': [],
+                      'failed_or_truncated_searches': [], 'platform_selection': [],
+                      'rejected_requirements': [], 'translation_lookup': {
+                          'arguments': trace['translation_lookup'].get('arguments'),
+                          'groups_checked': len(fireplay_translation.lookup_receipt(
+                              trace['translation_lookup'].get('response', trace['translation_lookup']),
+                              video['targets'], root)['groups']),
+                      }, 'translation_anchor': _translation_anchor(trace),
+                      'translation_material_search_queries': []}
+            if search_errors:
+                report['failed_or_truncated_searches'].extend(search_errors)
+                state = 'lookup_incomplete'
+            else:
+                state = 'translation_no_match'
+            digest = _save_search(code, scope, trace, report, root, profile=profile,
+                                  state=state)
+            return {**result, **report, 'state': state, 'search_sha256': digest}
         if not queries:
             result['search_sha256'] = _save_search(code, scope, {'no_search_identity': profile}, {}, root,
                                                    profile=profile, state='no_search_identity')
         return result
-    require(trace.get('searches'), 'Record at least one actual lookup response or error')
-    report = _candidates(record, video, trace, queries, root)
+    report = _candidates(record, video, trace, queries, root) if trace.get('searches') else {
+        'candidates': [], 'historical_deliveries': [], 'original_candidates': [],
+        'unread_requirement_ids': [], 'unverified_delivery_requirement_ids': [],
+        'failed_or_truncated_searches': [], 'platform_selection': [], 'rejected_requirements': [],
+    }
+    translation_candidates = _translation_candidates(video, trace.get('translation_lookup'), root)
+    if translation_candidates:
+        report['candidates'] = translation_candidates + report['candidates']
+    report['translation_lookup'] = {
+        'arguments': trace.get('translation_lookup', {}).get('arguments')
+        if isinstance(trace.get('translation_lookup'), dict) else None,
+        'groups_checked': len(fireplay.payload(
+            trace['translation_lookup'].get('response', trace['translation_lookup'])
+        ).get('groups', [trace['translation_lookup']]))
+        if trace.get('translation_lookup') else 0,
+    }
+    report['translation_anchor'] = _translation_anchor(trace)
+    report['translation_material_search_queries'] = (
+        [] if translation_candidates else _translation_material_search_queries(video))
     if profile == 'quick' and video.get('youtube_video_id') and 'material_usage' not in trace:
         report['failed_or_truncated_searches'].append('material_usage')
     unresolved = any(report[key] for key in ('unread_requirement_ids', 'unverified_delivery_requirement_ids',
@@ -383,6 +599,8 @@ def preflight(code, spec, index=1, root=ROOT):
                     and isinstance(fallback.get('reason'), str) and fallback['reason'].strip(),
                     'Record the actual lookup or review limitation')
         searches, candidates = [], {}
+        translation_anchors = []
+        translation_anchor_groups = []
         final_lookup = False
         for digest in dict.fromkeys(_digest(item) for item in digests):
             path = _state(code, scope, root) / f'{digest}.json'
@@ -404,6 +622,11 @@ def preflight(code, spec, index=1, root=ROOT):
             for key in ('candidates', 'original_candidates'):
                 for candidate in receipt['report'].get(key, []):
                     candidates[candidate['id']] = candidate
+            anchor = receipt['report'].get('translation_anchor') or {}
+            if anchor.get('state') != 'explicit_required':
+                translation_anchors.extend(anchor.get('material_ids') or [])
+                if anchor.get('translation_group_id'):
+                    translation_anchor_groups.append(anchor['translation_group_id'])
             searches.append({'sha256': digest, 'profile': receipt['profile'], 'state': state})
         require(not missing or final_lookup or fallback,
                 'Finish the quick platform lookup or record the actual bounded fallback')
@@ -437,6 +660,10 @@ def preflight(code, spec, index=1, root=ROOT):
                     'production_locales': [locale for locale in video['targets'] if locale in missing],
                     'searches': searches, 'candidate_dispositions': dispositions, 'fallback': fallback,
                     'timing': timing, 'recorded_at': utc_now()}
+        if len(set(translation_anchors)) == 1:
+            decision['translation_anchor_material_ids'] = sorted(set(translation_anchors))
+        if len(set(translation_anchor_groups)) == 1:
+            decision['translation_group_id'] = translation_anchor_groups[0]
         path = _preflight_path(code, scope, root)
         write_json(path, decision)
         return {'state': 'reuse_preflight_recorded', **decision,
@@ -618,8 +845,8 @@ def capture(code, spec, index=1, root=ROOT):
             evidence = _capture_ends(original, 'source', temporary, media.probe(original))
             evidence.update(_capture_ends(movie, 'delivery', temporary, metadata))
             video_digest = file_hash(movie)
-            require_clear(code, scope['source_sha256'], video_digest, root)
-            require_clear(candidate['old_requirement_code'], scope['source_sha256'], video_digest, root)
+            _require_lineage_clear(code, candidate['old_requirement_code'],
+                                   scope['source_sha256'], video_digest, root)
             value = {'id': capture_id, 'scope': scope, 'candidate': candidate, 'resource': resource,
                      'byte_identity': byte_identity,
                      'video_sha256': video_digest, 'metadata': {key: metadata[key] for key in
@@ -696,8 +923,8 @@ def package(code, spec, index=1, root=ROOT):
         _verify_capture(captured, folder, scope)
         review = _review(spec, captured, video, root)
         video_digest = captured['video_sha256']
-        require_clear(code, scope['source_sha256'], video_digest, root)
-        require_clear(captured['candidate']['old_requirement_code'], scope['source_sha256'], video_digest, root)
+        _require_lineage_clear(code, captured['candidate']['old_requirement_code'],
+                               scope['source_sha256'], video_digest, root)
         version = object_hash({'capture': captured['id'], 'review': review})
         review_path = folder / f'{version}-review.json'
         write_json(review_path, review)
@@ -744,10 +971,12 @@ def eligibility(code, record, video, item, folder, manifest, root):
             and meta.get('reuse_origin', 'historical_delivery') ==
             captured['candidate'].get('origin', 'historical_delivery'),
             'Reuse package language or historical identity changed')
-    require_clear(code, scope['source_sha256'], meta['video_sha256'], root)
-    require_clear(meta['old_requirement_code'], scope['source_sha256'], meta['video_sha256'], root)
-    require(publication_decision(meta['old_requirement_code'], meta['video_sha256'], root)
-            != 'blocked_major_or_incomplete', 'Historical video has an unresolved major or incomplete publication review')
+    _require_lineage_clear(code, meta['old_requirement_code'],
+                           scope['source_sha256'], meta['video_sha256'], root)
+    if meta['old_requirement_code']:
+        require(publication_decision(meta['old_requirement_code'], meta['video_sha256'], root)
+                != 'blocked_major_or_incomplete',
+                'Historical video has an unresolved major or incomplete publication review')
     specs = record.get('delivery_specifications', {})
     if specs.get('aspect_ratio'):
         width, height = specs['aspect_ratio']
@@ -758,8 +987,10 @@ def eligibility(code, record, video, item, folder, manifest, root):
                 'Clarified clear-audio delivery needs a hash-bound passing audio review')
     provenance = {'mode': PACKAGE_KIND, 'old_requirement_code': meta['old_requirement_code'],
                   'old_material_id': meta['old_material_id'], 'review_sha256': files['evidence/review.json']}
-    if meta.get('reuse_origin') == 'upstream_original':
+    if meta.get('reuse_origin') in {'upstream_original', 'translation_group', 'unassociated_translation'}:
         provenance['reuse_origin'] = meta['reuse_origin']
+    if captured['candidate'].get('needs_translation_binding'):
+        provenance['needs_translation_binding'] = True
     return provenance
 
 

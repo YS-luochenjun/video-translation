@@ -88,9 +88,11 @@ def paused_locales(record, video, root, missing, packages=None):
 def active_sources(root, registry=None):
     from .fireplay_submission import coverage
     from .delivery_layout import catalog
-    from .fireplay_monitor import _platform_rejected, _state as monitor_state
+    from .fireplay_monitor import _exclusion, _platform_rejected, _state as monitor_state
     root = Path(root)
     platform_status = monitor_state(root)
+    monitor_config_path = root / 'config/fireplay-monitor.json'
+    monitor_config = read_json(monitor_config_path) if monitor_config_path.exists() else {}
     index = catalog(root)
     if not index.exists():
         index = root / 'outputs/index.json'
@@ -103,10 +105,11 @@ def active_sources(root, registry=None):
         record = read_json(path)
         shared = record.get('chat', {}).get('threadId')
         shared_policy = record.get('thread_policy') != 'one_chat_per_source_video_all_locales'
+        withdrawn = _exclusion(monitor_config, record['code'], record['requirement_id'])
         rejected = _platform_rejected(record, platform_status)
         for video in record['videos']:
             chat = video.get('chat', {})
-            if rejected and chat.get('state') == 'ready':
+            if (withdrawn or rejected) and chat.get('state') == 'ready':
                 continue
             inherited = shared_policy and chat.get('threadId') == shared and video['index'] != 1
             occupied = (chat.get('state') in {'reserved', 'unknown', 'ready'}

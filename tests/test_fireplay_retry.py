@@ -14,10 +14,10 @@ class UploadRetryTests(unittest.TestCase):
     returned_setup = fixtures.FireplayTests.returned_setup
     verify_upload = fixtures.FireplayTests.verify_upload
 
-    def start(self):
-        self.returned_setup()
+    def start(self, **options):
+        self.returned_setup(**options)
         self.box = self.root / 'state/fireplay' / fixtures.CODE / 'return-1.json'
-        fireplay.dispatch(fixtures.CODE, True, self.root)
+        return fireplay.dispatch(fixtures.CODE, True, self.root)['operation']
 
     def spec(self, attempt=1):
         evidence = f'work/timeout-{attempt}.json'
@@ -104,6 +104,92 @@ class UploadRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'actual timeout observation'):
             fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
 
+    def test_interrupted_before_put_retries_only_with_current_evidence_and_404(self):
+        operation = self.start(upload_route='presign')
+        url = 'https://example.com/unstarted.mp4'
+        presign = {'upload_attempt': 1, 'video_sha256': operation['video_sha256'],
+                   'response': {'publicUrl': url, 'resourceId': fixtures.RESOURCE}}
+        checkpoint = fireplay.receipt(fixtures.CODE, 'upload-1', presign, self.root)['presign']
+        self.assertEqual(fireplay.dispatch(fixtures.CODE, True, self.root)['state'], 'needs_reconciliation')
+        evidence = 'work/unstarted-put.json'
+        observation = {'upload_attempt': 1, 'resource_id': fixtures.RESOURCE, 'put_dispatched': False}
+        check = {'upload_attempt': 1, 'resource_id': fixtures.RESOURCE, 'url': url,
+                 'http_method': 'GET', 'http_status': 404, 'completed': False, 'checked_at': utc_now()}
+        spec = {'unstarted_put_evidence': evidence, 'reconciliation': check, 'authority': {
+            'authority': 'user', 'authorization_ref': 'synthetic-standing-retry',
+            'source_quote': 'Synthetic authorization for bounded file recovery'}}
+        original = read_json(self.box)
+        for invalid in ({'put_dispatched': True}, {'put_dispatched': None},
+                        {'upload_attempt': 2}, {'resource_id': fixtures.THREAD}):
+            with self.subTest(invalid=invalid):
+                write_json(self.root / evidence, {**observation, **invalid})
+                with self.assertRaisesRegex(WorkflowError, 'PUT was not dispatched'):
+                    fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+        write_json(self.root / evidence, observation)
+        with self.assertRaisesRegex(WorkflowError, 'HTTP 404'):
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', {
+                **spec, 'reconciliation': {**check, 'http_status': None}}, True, self.root)
+        self.assertEqual(read_json(self.box), original)
+        retry = fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+        self.assertEqual(retry['state'], 'retry_prepared')
+        self.assertEqual(retry['record']['previous_operation']['presign'], checkpoint)
+        self.assertEqual(retry['record']['reconciliation'], check)
+        self.assertEqual(retry['record']['unstarted_put_sha256'], file_hash(self.root / evidence))
+        self.assertNotIn('timeout_evidence', retry['record'])
+        self.assertEqual(fireplay.dispatch(fixtures.CODE, True, self.root)['operation']['attempt'], 2)
+
+        next_url = url + '.second'
+        fireplay.receipt(fixtures.CODE, 'upload-1', {**presign, 'upload_attempt': 2,
+                         'response': {'publicUrl': next_url, 'resourceId': fixtures.THREAD}}, self.root)
+        next_check = {**check, 'upload_attempt': 2, 'resource_id': fixtures.THREAD,
+                      'url': next_url, 'checked_at': utc_now()}
+        with self.assertRaisesRegex(WorkflowError, 'PUT was not dispatched'):
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', {
+                **spec, 'reconciliation': next_check}, True, self.root)
+        fireplay_retry.retry_upload(fixtures.CODE, 'es', {
+            **self.spec(2), 'reconciliation': next_check}, True, self.root)
+        self.assertEqual(fireplay.dispatch(fixtures.CODE, True, self.root)['operation']['attempt'], 3)
+        with self.assertRaisesRegex(WorkflowError, 'retry limit'):
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+
+    def test_checkpointed_timeout_retries_only_after_readback_and_keeps_attempts(self):
+        operation = self.start(upload_route='presign')
+        for attempt, (resource_id, status) in enumerate(((fixtures.RESOURCE, 404), (fixtures.THREAD, None)), 1):
+            with self.subTest(attempt=attempt):
+                response = {'publicUrl': f'https://example.com/{resource_id}.mp4', 'resourceId': resource_id}
+                presign = {'upload_attempt': attempt, 'video_sha256': operation['video_sha256'], 'response': response}
+                checkpoint = fireplay.receipt(fixtures.CODE, 'upload-1', presign, self.root)['presign']
+                self.assertEqual(checkpoint['upload_attempt'], operation['attempt'])
+                spec = self.spec(attempt)
+                with self.assertRaisesRegex(WorkflowError, 'before retrying'):
+                    fireplay_retry.retry_upload(fixtures.CODE, 'es', spec, True, self.root)
+                check = {'upload_attempt': attempt, 'resource_id': resource_id, 'url': response['publicUrl'],
+                         'http_method': 'GET', 'http_status': status, 'completed': False, 'checked_at': utc_now()}
+                for wrongly_bound in ({'upload_attempt': attempt + 1}, {'url': response['publicUrl'] + '.other'}):
+                    with self.assertRaisesRegex(WorkflowError, 'exact saved presign'):
+                        fireplay_retry.retry_upload(fixtures.CODE, 'es', {
+                            **spec, 'reconciliation': {**check, **wrongly_bound}}, True, self.root)
+                with self.assertRaisesRegex(WorkflowError, 'belong to the current upload attempt'):
+                    fireplay_retry.retry_upload(fixtures.CODE, 'es', {**spec, 'reconciliation': {
+                        **check, 'checked_at': '2000-01-01T00:00:00Z'}}, True, self.root)
+                with self.assertRaisesRegex(WorkflowError, 'matches the frozen video'):
+                    fireplay_retry.retry_upload(fixtures.CODE, 'es', {**spec, 'reconciliation': {
+                        **check, 'http_status': 200, 'completed': True,
+                        'bytes': checkpoint['bytes'], 'sha256': checkpoint['sha256']}}, True, self.root)
+                retry = fireplay_retry.retry_upload(fixtures.CODE, 'es', {
+                    **spec, 'reconciliation': check}, True, self.root)
+                self.assertEqual(retry['state'], 'retry_prepared')
+                self.assertEqual(retry['record']['previous_operation']['presign'], checkpoint)
+                self.assertEqual(retry['record']['reconciliation'], check)
+                operation = fireplay.dispatch(fixtures.CODE, True, self.root)['operation']
+                self.assertEqual(operation['attempt'], attempt + 1)
+                with self.assertRaisesRegex(WorkflowError, 'current upload attempt'):
+                    fireplay.receipt(fixtures.CODE, 'upload-1', presign, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'retry limit'):
+            fireplay_retry.retry_upload(fixtures.CODE, 'es', self.spec(3), True, self.root)
+        self.assertEqual(len(read_json(self.box)['upload_attempts']['upload-1']), 2)
+        self.assertEqual(len(list(self.box.with_name('receipts').glob('1-upload-1-presign-attempt-*.json'))), 2)
+
 
 class ImportRetryTests(unittest.TestCase):
     setUp = fixtures.FireplayTests.setUp
@@ -176,6 +262,21 @@ class ImportRetryTests(unittest.TestCase):
         binding = fireplay.dispatch(fixtures.CODE, True, self.root)['operation']
         self.assertEqual(binding['id'], 'bind')
         self.assertEqual(set(binding['arguments']['items'][0]['material_ids']), {fixtures.MID, fixtures.RID})
+
+    def test_private_head_failure_requires_matching_public_get(self):
+        self.prepare_batch()
+        rows = [{'item_index': 0, 'success': False, 'error_code': 'MCP_R2_VIDEO_HEAD_FAILED'}]
+        fireplay.receipt(fixtures.CODE, self.batch['id'], {'response': {'results': rows}}, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'observed transient Fireplay failure'):
+            fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, root=self.root)
+        check = self.spec['reconciliation']
+        package = read_json(self.box)['packages'][0]
+        check['resource_get'] = {
+            'url': 'https://example.com/video-1.mp4', 'http_status': 200, 'video_sha256': package['sha256'],
+        }
+        check['evidence'].append({'path': package['file'], 'sha256': package['sha256']})
+        preview = fireplay_retry.retry_import(fixtures.CODE, 'es', self.spec, root=self.root)
+        self.assertEqual(preview['operation']['arguments']['items'], self.batch['arguments']['items'][:1])
 
     def test_live_unknown_or_known_material_does_not_enable_a_retry(self):
         self.prepare_batch()

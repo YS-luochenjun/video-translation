@@ -16,12 +16,13 @@ class RequestModelAuthorizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp) / 'runs' / 'fixture'
             write_json(run / 'run.json', {'source': 'inputs/source.mp4', 'source_sha256': 'source'})
+            alternative = 'elevenlabs/text-to-speech-multilingual-v2'
             with self.assertRaises(WorkflowError):
-                require_remote_task(MODEL, run=run)
+                require_remote_task(alternative, run=run)
             client = KieClient(key='fixture-key')
             with patch.object(client, '_request') as request:
                 with self.assertRaises(WorkflowError):
-                    client.create({'model': MODEL, 'input': {}})
+                    client.create({'model': alternative, 'input': {}})
                 request.assert_not_called()
 
     def test_authorization_is_limited_to_one_budget_source_model_and_run(self):

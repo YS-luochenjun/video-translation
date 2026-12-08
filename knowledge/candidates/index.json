@@ -3,7 +3,7 @@
   "semantics": "Derived navigation only. Partial adoption is not whole-record promotion; no_adoption_record does not prove no review. Exact-text groups do not merge scope, sources, outcomes or quality holds. Read the hash-bound original and adoption map for retained failures and limitations.",
   "counts": {
     "partial_adoption_recorded": 57,
-    "no_adoption_record": 162,
+    "no_adoption_record": 163,
     "synthetic_only": 4
   },
   "entries": [
@@ -1225,6 +1225,21 @@
       "review_status": "no_adoption_record",
       "reviews": [],
       "hypothesis_sha256": "c5ebb313d31e1d154ad21c32826c0cd7e5a7aa5ac26b1d842cb91196414172af"
+    },
+    {
+      "id": "APC-20261207-057-01-80db7093c0",
+      "path": "knowledge/candidates/APC-20261207-057-01-80db7093c0.json",
+      "original_sha256": "1101d64c30c80438c504e44663a3579aa9950a64d93d42d75eef0034f5088c9d",
+      "status": "candidate",
+      "scope": {
+        "workflow": "video-localization",
+        "target_language": "ja",
+        "source_sha256": "82d533d996e40f9dec0020faa262c2c344f7d40f512fc288e701cee19013e89f"
+      },
+      "historical_outcome": "revise",
+      "review_status": "no_adoption_record",
+      "reviews": [],
+      "hypothesis_sha256": "a8f204cce3c37146a58642bebe57f7d33a9097de5186463e05ce15e18a1f0ab4"
     },
     {
       "id": "DEV-20261104-gemini-tts-two-speaker-guard",

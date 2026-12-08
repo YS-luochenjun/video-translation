@@ -160,8 +160,9 @@ def advance_batch(batch_id, deliver=False, root=ROOT):
 
 @guarded
 def tts_packet(run, voice, estimate, speech_ids=None, fallback_voices=None):
-    from . import model_tasks
-    from .model_routing import selected as selected_model
+    import re
+    from . import budgets, model_tasks
+    from .model_routing import policy
     from .tts_recovery import fallback_voice_coverage, validate_fallback_voices
     inventory = read_json(run / 'analysis/inventory.json')
     lines = inventory.get('speech_segments', [])
@@ -169,7 +170,30 @@ def tts_packet(run, voice, estimate, speech_ids=None, fallback_voices=None):
     selected = {line['id']: line for line in lines}
     require(ids and all(key in selected for key in ids), 'Select existing final speech segments')
     locale = read_json(run / 'inputs/request.json')['target_language']
-    model = selected_model('tts')
+    model = budgets.tts_request_model(run)
+    if model in (model_tasks.ELEVENLABS_V3, model_tasks.ELEVENLABS_V2):
+        require(re.fullmatch(r'[A-Za-z0-9]{20}', voice), 'Use a verified ElevenLabs voice ID with --voice')
+        require(fallback_voices is None, 'The request uses a fixed TTS model. Use --voice for the primary voice.')
+        route = next(route for route in policy(run.parent.parent)['tts_recovery']['fallbacks']
+                     if route['model'] == model)
+        language = model_tasks.tts_language_code(locale)
+        require(language in route['language_codes'].split(), 'The request TTS model does not support the target language')
+        texts = [selected[key]['target_text'] for key in ids]
+        if model == model_tasks.ELEVENLABS_V3:
+            inputs = {'language_code': language, 'dialogue': [{'text': text, 'voice': voice} for text in texts]}
+        else:
+            texts = [' '.join(texts)]
+            inputs = {'language_code': language, 'text': texts[0], 'voice': voice}
+        data = {'source_sha256': file_hash(workflow.source_path(run)),
+                'purpose': 'Narration from finalized speech copy',
+                'estimated_credits': max(estimate, model_tasks.elevenlabs_estimate(route, texts)),
+                'speech_ids': ids, 'payload': {'model': model, 'input': inputs}}
+        relative = 'inputs/tts-' + object_hash(data)[:16] + '.json'
+        write_json(run / relative, data)
+        model_tasks.packet(run, relative)
+        return {'packet': relative, 'model': model, 'estimated_credits': data['estimated_credits'],
+                'paid_submission': False,
+                'next': 'Review the exact copy and verified voice before submitting the request-fixed model'}
     direction = (f'Read only the exact supplied dialogue in {locale}, in the given order. '
                  'Preserve names, numbers and claims. Do not translate, paraphrase, omit, repeat, '
                  'or speak instructions or speaker labels. Use clear natural advertising speech '

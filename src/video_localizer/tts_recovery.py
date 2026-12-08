@@ -35,17 +35,24 @@ def _explicit_rejection(recovery, job):
             and job.get('error') in recovery.get('explicit_submission_rejections', []))
 
 
+def _settled_invalid_audio(job):
+    credits = job.get('credits_consumed')
+    return (job.get('state') == 'response_invalid' and job.get('provider_state') == 'success'
+            and bool(job.get('task_id')) and not job.get('result')
+            and bool(job.get('result_manifest')) and bool(job.get('result_manifest_sha256'))
+            and isinstance(credits, (int, float)) and not isinstance(credits, bool) and 0 <= credits < float('inf'))
+
+
 def tts_recovery_model(root, job, *, locale=None):
-    if (job.get('kind') != 'audio_task' or job.get('model') not in model_tasks.TTS_MODELS
-            or not job.get('packet') or job.get('state') not in ('fail', 'failed')):
+    if (job.get('tts_request_primary') or job.get('kind') != 'audio_task' or job.get('model') not in model_tasks.TTS_MODELS
+            or not job.get('packet') or job.get('state') not in ('fail', 'failed', 'response_invalid')):
         return None
     recovery = policy(root).get('tts_recovery', {})
-    settled_failure = (job.get('task_id') and not isinstance(job.get('credits_consumed'), bool)
+    settled_failure = (job['state'] in ('fail', 'failed') and job.get('task_id')
+                       and not isinstance(job.get('credits_consumed'), bool)
                        and job.get('credits_consumed') == 0
                        and str(job.get('provider_code')) in recovery.get('transient_provider_codes', []))
-    if not settled_failure and not _explicit_rejection(recovery, job):
-        return None
-    if not locale:
+    if not locale or not (settled_failure or _explicit_rejection(recovery, job) or _settled_invalid_audio(job)):
         return None
     routes = recovery['fallbacks']
     models = [route['model'] for route in routes]
@@ -61,7 +68,8 @@ def _journal_packet_hash(job, packet):
 
 
 def recorded_fallback_hint(run, job):
-    if job.get('state') not in ('fail', 'failed') or job.get('model') not in model_tasks.TTS_MODELS or not job.get('packet'):
+    if ((job.get('state') not in ('fail', 'failed') and not _settled_invalid_audio(job))
+            or job.get('model') not in model_tasks.TTS_MODELS or not job.get('packet')):
         return None
     path = inside(run, job['packet'])
     if not path.is_file():
@@ -127,7 +135,7 @@ def _take(run, speech_id, job, ids, *, reused):
 @guarded
 def advance_tts_fallback(run, receipt, client=None):
     """Advance only a production packet with preselected backup voices."""
-    if receipt.get('state') not in ('fail', 'failed'):
+    if receipt.get('state') not in ('fail', 'failed', 'response_invalid'):
         return receipt
     failed_id = receipt.get('id') or receipt.get('job')
     require(isinstance(failed_id, str) and re.fullmatch(r'[a-f0-9]{64}', failed_id),
@@ -209,7 +217,7 @@ def prepare_tts_fallback(run, relative, failed_job_id, *, failed_run=None, speec
     locale = read_json(run / 'inputs/request.json')['target_language']
     recovery = policy(root)['tts_recovery']
     model = tts_recovery_model(root, failure, locale=locale)
-    require(model, 'No compatible next TTS route after the recorded terminal zero-credit provider failure or explicit submission rejection')
+    require(model, 'No compatible next TTS route after the recorded terminal zero-credit provider failure, explicit submission rejection, or settled invalid audio')
     route = next(route for route in recovery['fallbacks'] if route['model'] == model)
     current = model_tasks.packet(run, relative)
     require(current['payload']['model'] in model_tasks.GEMINI_TTS_MODELS
@@ -223,6 +231,16 @@ def prepare_tts_fallback(run, relative, failed_job_id, *, failed_run=None, speec
     original_ids = current['speech_ids']
     ids = speech_ids or original_ids
     require(len(ids) == len(set(ids)) and set(ids) <= set(original_ids), 'Select distinct speech IDs from the supplied packet')
+    if _settled_invalid_audio(failure):
+        require(evidence_run == run, 'Use settled invalid audio from the same run')
+        failed_packet = read_json(inside(run, failure['packet']))
+        manifest = inside(run, failure['result_manifest'])
+        require(failed_packet.get('tts_fallback_source_packet', failure['packet']) == relative
+                and _journal_packet_hash(failure, failed_packet) == failure.get('packet_sha256')
+                and failed_packet['payload']['model'] == failure['model']
+                and set(ids) <= set(failed_packet['speech_ids'])
+                and manifest.is_file() and file_hash(manifest) == failure['result_manifest_sha256'],
+                'Invalid audio must match the failed speech IDs, original packet and result manifest')
     if _explicit_rejection(recovery, failure):
         rejected_packet = read_json(inside(run, failure['packet']))
         rejected_payload = rejected_packet['payload']
@@ -246,7 +264,8 @@ def prepare_tts_fallback(run, relative, failed_job_id, *, failed_run=None, speec
         job = read_json(job_path)
         if job.get('model') not in model_tasks.TTS_MODELS:
             continue
-        if job.get('state') in ('success', 'fail', 'failed') and job.get('credits_consumed') is not None:
+        if (_settled_invalid_audio(job)
+                or job.get('state') in ('success', 'fail', 'failed') and job.get('credits_consumed') is not None):
             continue
         previous_path = inside(run, job['packet']) if job.get('packet') else None
         if previous_path and previous_path.is_file():
@@ -269,7 +288,7 @@ def prepare_tts_fallback(run, relative, failed_job_id, *, failed_run=None, speec
                 )
                 previous_payload = previous.get('payload', {})
                 dispatch = reservation.get('dispatch') or {}
-                ordered_models = [policy(root)['tts'], *(item['model'] for item in recovery['fallbacks'])]
+                ordered_models = [current['payload']['model'], *(item['model'] for item in recovery['fallbacks'])]
                 if (_explicit_rejection(recovery, job)
                         and job.get('model') in ordered_models
                         and ordered_models.index(job['model']) < ordered_models.index(model)

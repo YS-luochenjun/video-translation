@@ -201,8 +201,9 @@ async function checkScrollBoundaries(page, region) {
     assert.equal(await codexSummary.locator('strong').textContent(),'6,800 Tokens');
     assert.equal(await codexSummary.locator('small').textContent(),'共 20,400 Tokens · 3 / 5 个会话有记录 · 3 个参与平均');
     const kieSummary=page.locator('#system-kie-summary');
-    assert.equal(await kieSummary.locator('strong').textContent(),'7.5 Credits');
-    assert.equal(await kieSummary.locator('small').textContent(),'共 65 Credits（已知实扣） · 2 / 5 个会话费用已确认 · 2 个参与平均');
+    assert.equal(await kieSummary.locator('strong').textContent(),'约 11.86 Credits');
+    assert.equal(await kieSummary.locator('small').textContent(),'共 65 Credits（已知实扣） · 3 个会话参与平均');
+    assert.equal(await page.getByRole('row',{name:/待确认测试/}).locator('td').last().textContent(),'20 · 1 笔待确认');
     await page.route('**/api/session-usage',route=>route.fulfill({json:{sessions:[
       ...Array.from({length:16},(_,index)=>({title:`常规会话 ${index}`,codex_total:1000,kie:{known:10,unknown:0,ambiguous:0}})),
       {title:'低值会话',codex_total:0,kie:{known:0,unknown:0,ambiguous:0}},
@@ -215,8 +216,8 @@ async function checkScrollBoundaries(page, region) {
     await page.getByRole('row',{name:/^高值会话/}).waitFor();
     assert.equal(await codexSummary.locator('strong').textContent(),'953 Tokens');
     assert.equal(await codexSummary.locator('small').textContent(),'共 166,200 Tokens · 20 / 21 个会话有记录 · 17 个参与平均');
-    assert.equal(await kieSummary.locator('strong').textContent(),'9.529 Credits');
-    assert.equal(await kieSummary.locator('small').textContent(),'共 6,662 Credits（已知实扣） · 20 / 21 个会话费用已确认 · 17 个参与平均');
+    assert.equal(await kieSummary.locator('strong').textContent(),'约 36.78 Credits');
+    assert.equal(await kieSummary.locator('small').textContent(),'共 6,662 Credits（已知实扣） · 18 个会话参与平均');
     await page.setViewportSize({width:375,height:1000});
     assert(await page.locator('#system-usage').evaluate(table=>table.scrollWidth>table.clientWidth));
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));

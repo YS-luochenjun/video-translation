@@ -1,7 +1,22 @@
 {
   "schema_version": 1,
   "historical_translation_reuse": {
-    "enabled": true
+    "enabled": true,
+    "translation_version_policy": {
+      "enabled": true,
+      "lookup_tool": "material_translation_lookup",
+      "bind_tool": "material_translation_bind",
+      "lookup_input": "exact_material_id_or_full_youtube_url",
+      "lookup_requires_all_groups": true,
+      "language_tag_required_for_new_material": true,
+      "unassociated_search_tool": "material_list",
+      "conflict_result": "manual_review",
+      "success_statuses": [
+        "created",
+        "extended",
+        "unchanged"
+      ]
+    }
   },
   "youtube_source_backup": {
     "try_local_first": true,

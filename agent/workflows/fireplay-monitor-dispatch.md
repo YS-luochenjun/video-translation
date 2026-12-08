@@ -7,7 +7,7 @@
 1. `assess` 登记合范围请求及 `state/fireplay/CODE/monitor-authority.json`，沿用精确UUID及用户持续授权。
 2. 按 `ready_to_dispatch` 及其 `sources` 顺序推进。先按[编号接入](fireplay-intake.md#读取与下载)准备原片。YouTube 精确查库缺片时按[缺片补取](fireplay-intake.md#youtube-缺片补取)接入及复查，再运行 `fireplay-chat CODE --video N --execute`。有名额时登记预约。首片需按[需求状态](fireplay-intake.md#需求状态)改为「进行中」并读回，再建聊。建聊回执逐原片绑定。`unknown` 先查 `list_threads`/`read_thread`。已有聊天沿原编号继续。
 3. 各原片聊天在自己的序号上执行 `fireplay-start`，共用本需求去重语种×60的账本。每次绑定完成后做一次真实启动交接核对，按[聊天、授权与制作](fireplay-intake.md#聊天授权与制作)检查首轮：运行中不打断；空闲且未启动的，先核对真实阻塞和在途操作，再沿原threadId使用下文持久signal明确派发实际启动，不等待下一轮才处理首轮误退出。只确认交接，不持续盯着制作。各片沿自己的回传进度交付，首个绑定的会话协调整单结案。
-4. 无名额时保留 `ready_to_dispatch`，按全局占用继续排队。原片完成真实绑定后开放名额。P0优先用有冲突的资源，其余优先级有空位即推进。
+4. 无名额时保留 `ready_to_dispatch`。仅 `queue_scope=owned` 的原片属于本项目排队；未开始的需求仍是可由其他机器承接的候选。有空位再次接单前刷新实际平台状态，其他机器已开始的候选退出本轮首次派发。原片完成真实绑定后开放名额。P0优先用有冲突的资源，其余优先级有空位即推进。
 5. 每次真实建聊/恢复及每轮status后处理 `completion_watch`：[20分钟完成盯办](fireplay-completion-watch.md)按config.completion_watch单独调度。`host_action=ensure_active` 时先核对角色文件、manifest及应用真实定时任务；已有活动盯办复用并追加新项，没有才通过automation_update创建；已删除的旧盯办遇到新接入必须重新创建，不能沿用旧ID或旧批次已完成结论。创建/更新提示使用config指定的可迁移模板，按当前项目和实际主控聊天绑定，不把本机ID当跨机器安装证据。保存真实ID/回执后更新manifest与角色文件，不以本地计划冒充已创建；创建unknown先核查。长期发现巡检始终保持30分钟ACTIVE。
 
 ## 补交与经验收尾
@@ -31,7 +31,7 @@ sent只表示消息已送达。租约默认120分钟，到期signal_state=owner_
 `config/fireplay-intake.json.coordinator_recovery` 保存持续授权。完成盯办每轮取一次即时状态。会话在运行时让原负责人继续，之后按原节奏核查。空闲、报错、超时或遇到上限时，核对实际回执与独立可推进范围，由中控台决定并登记恢复。制作会话可执行原权限内的常规动作，额外尝试、付费例外和加额由中控台批准。
 
 - Fireplay 短时故障按回执和服务端建议退避，按[缺项补交](fireplay-publication.md#缺项补交)核对资源、素材和绑定。有匹配素材时复用，仍缺交时让负责人执行有界重传或单项补入库。其他已就绪语种先交。宿主审批或平台权限以实际回执为准。
-- KIE 有任务ID时先查询原任务。限流和超时先检查已接受或已产出记录，可用时选择经过验证的备用模型。确需再次发起已有请求时，中控台依据原任务、回执、可用备选与预计费用批准一次新的尝试，保留原费用及未知占位。每次再失败重新判断，避免在同一已知故障上连发。
+- KIE 有任务ID时先查询原任务。限流和超时先检查已接受或已产出记录，可用时选择经过验证的备用模型。确需再次发起已有请求时，中控台依据原任务、回执、可用备选与预计费用批准一次新的尝试，保留原费用及未知占位。已结算、返回成功但实际配音过短（`tts_audio_too_short`）的任务，也可按精确任务ID批准单次付费重试，沿用原账本并保留无效音频证据。每次再失败重新判断，避免在同一已知故障上连发。
 - 制作或返工到默认轮次时，中控台先定位仍可改善的具体缺陷，批准一个有明确变化和验收点的额外轮次。额度不足时沿原账本用 `budget-amend` 增加预计需要的额度。常规加额按原授权执行，额外加额使用当前中控授权引用加唯一决策后缀及真实用户原话，并在本地登记需求、原因、预计费用和实际修改回执。
 - KIE 音频任务的 `model-task --retry-failed` 和正式返工计划支持独立决策文件。由中控台把每条决定写到 `runs/RUN/inputs/coordinator-recovery/DECISION.json`，字段为 `authority:"coordinator"`、`coordinator_thread_id`、配置中的 `authorization_ref`、`code`、`requirement_id`、`content_version`、`video_index`、`run`、`budget`、`reason`、项目相对路径 `evidence_path` 及 `evidence_sha256`。`action:"provider_retry"` 另附要恢复的精确 `job_id`。`action:"full_revision"` 每份不同缺陷证据增加一轮，旧计划仍计数。文件与当前需求不匹配时，默认门禁继续生效。记录派发、结果及待办，生产会话沿原现场执行。
 

@@ -28,15 +28,17 @@ class AudioTaskTests(unittest.TestCase):
         source.parent.mkdir()
         source.write_bytes(b'bound source for journal tests')
         write_json(self.run / 'run.json', {'source': 'inputs/source.mp4', 'source_sha256': file_hash(source)})
+        write_json(self.run / 'inputs/request.json', {'target_language': 'zh-CN'})
         write_json(self.run / 'analysis/inventory.json', {'speech_segments': [{'id': 'a001', 'target_text': '你好'}]})
         self.data = {'source_sha256': file_hash(source), 'purpose': 'Chinese narration trial', 'estimated_credits': 5, 'speech_ids': ['a001'],
-                     'payload': {'model': selected('tts'), 'input': {'speakers': [{'speaker_id': 'Speaker 1', 'voice_name': 'Kore'}], 'dialogue_turns': [{'speaker_id': 'Speaker 1', 'text': '你好'}]}}}
+                     'payload': {'model': selected('tts'), 'input': {'language_code': 'zh',
+                         'dialogue': [{'text': '你好', 'voice': 'EXAVITQu4vr4xnSDxMaL'}]}}}
         write_json(self.run / 'inputs/tts.json', self.data)
         self.calls = []
         outer = self
         class Client:
             def credits(self): return 1000
-            def create(self, payload):
+            def create(self, payload, **kwargs):
                 outer.calls.append(payload)
                 return 'fixture-task'
         self.client = Client()
@@ -51,7 +53,7 @@ class AudioTaskTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_ambiguous_post_cannot_be_resubmitted(self):
-        self.client.create = lambda payload: (_ for _ in ()).throw(ApiError('timeout', ambiguous=True))
+        self.client.create = lambda payload, **kwargs: (_ for _ in ()).throw(ApiError('timeout', ambiguous=True))
         with self.assertRaises(ApiError): audio_tasks.submit(self.run, 'inputs/tts.json', self.client)
         self.assertEqual(audio_tasks.submit(self.run, 'inputs/tts.json', self.client)['state'], 'ambiguous')
 
@@ -90,7 +92,7 @@ class AudioTaskTests(unittest.TestCase):
 
     def test_tts_retranslation_is_blocked_before_paid_creation(self):
         changed = copy.deepcopy(self.data)
-        changed['payload']['input']['dialogue_turns'][0]['text'] = '您好'
+        changed['payload']['input']['dialogue'][0]['text'] = '您好'
         write_json(self.run / 'inputs/tts.json', changed)
         with self.assertRaisesRegex(WorkflowError, 'TTS copy differs from final speech script'):
             audio_tasks.submit(self.run, 'inputs/tts.json', self.client)

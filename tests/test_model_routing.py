@@ -2,12 +2,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from video_localizer import budgets, model_tasks, workflow
 from video_localizer.common import WorkflowError, file_hash, object_hash, read_json, write_json
 from video_localizer.kie import ApiError, KieClient
+from video_localizer.model_routing import policy
 from video_localizer.production import tts_packet
 from video_localizer.tts_recovery import advance_tts_fallback, prepare_tts_fallback
 
@@ -31,6 +33,7 @@ class ModelRoutingTests(unittest.TestCase):
         for model in ('veo-3-1', 'wan/2-7-videoedit', 'kling-3.0-omni/transformation', 'wan/2-6-flash-video-to-video',
                       'bytedance/seedance-2-fast', 'elevenlabs/text-to-speech-turbo-2-5',
                       'google/gemini-2-5-pro-tts',
+                      model_tasks.GEMINI_FLASH_TTS,
                       'ai-music-api/separate-vocals'):
             with self.subTest(model=model), patch.object(client, '_request') as request:
                 with self.assertRaises(WorkflowError):
@@ -39,35 +42,46 @@ class ModelRoutingTests(unittest.TestCase):
 
     def test_single_video_and_tts_models_are_accepted(self):
         client = KieClient(key='fixture-key')
-        for model in ('wan/3-0-video', 'google/gemini-3-8-flash-tts'):
+        for model in ('wan/3-0-video', model_tasks.ELEVENLABS_V3):
             with patch.object(client, '_request', return_value={'taskId': 'fixture-task'}):
                 self.assertEqual(client.create({'model': model, 'input': {}}), 'fixture-task')
 
-    def test_default_tts_packet_separates_flash_style_from_exact_dialogue(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            run = Path(temporary) / 'runs' / 'flash-tts'
-            run.mkdir(parents=True)
-            source = run / 'source.mp4'
-            source.write_bytes(b'fixture source')
-            write_json(run / 'run.json', {'source': source.name, 'source_sha256': file_hash(source)})
-            write_json(run / 'inputs/request.json', {'target_language': 'th'})
-            text = 'สวัสดีค่ะ'
-            write_json(run / 'analysis/inventory.json', {'speech_segments': [
-                {'id': 'speech', 'target_text': text, 'caption_policy': 'none',
-                 'caption_ids': [], 'caption_reason': 'Fixture has no source captions.'}]})
-            result = tts_packet(run, 'Kore', 1)
-            payload = read_json(run / result['packet'])['payload']
-            self.assertFalse(result['paid_submission'])
-            self.assertEqual(payload['model'], 'google/gemini-3-8-flash-tts')
-            self.assertEqual(set(payload['input']), {'speakers', 'dialogue_turns'})
-            self.assertEqual(payload['input']['speakers'], [{'speaker_id': 'Speaker 1', 'voice_name': 'Kore'}])
-            turn = payload['input']['dialogue_turns'][0]
-            self.assertEqual(turn['text'], text)
-            self.assertIn('dialogue in th', turn['style'])
-            self.assertEqual(result['backup_voice_coverage'], [
-                {'model': model_tasks.ELEVENLABS_V3, 'missing_speech_ids': ['speech']}])
-            self.assertIn('--fallback-voices', result['backup_voice_advisory'])
-            self.assertNotIn('fallback_voices', read_json(run / result['packet']))
+    def test_tts_route_is_shared_by_runs_and_stays_pinned_after_a_default_change(self):
+        run, legacy_packet, budget, client, voice = self._tts_production_fixture()
+        root = run.parent.parent
+        current = {**policy(), 'tts': model_tasks.ELEVENLABS_V3}
+        routing = root / 'config/model-routing.json'
+        write_json(routing, current)
+        with self.assertRaisesRegex(WorkflowError, 'submissions are paused'):
+            model_tasks.submit(run, legacy_packet, client)
+        client.create.assert_not_called()
+        primary = tts_packet(run, voice, .01, ['opening'])
+        result = read_json(run / primary['packet'])
+        self.assertEqual(result['payload'], {'model': model_tasks.ELEVENLABS_V3, 'input': {
+            'language_code': 'ar', 'dialogue': [{'text': 'مرحبًا.', 'voice': voice}]}})
+        self.assertGreater(primary['estimated_credits'], .01)
+        client.create.side_effect = ['primary-task', 'second-task']
+        submitted = model_tasks.submit(run, primary['packet'], client)
+        self.assertEqual(budgets.for_run(run)['tts_model'], model_tasks.ELEVENLABS_V3)
+        client.status.return_value = {'state': 'fail', 'failCode': '524', 'creditsConsumed': 0}
+        failed = workflow.poll(run, submitted['job'], client=client, auto_tts_fallback=True)
+        self.assertNotIn('tts_fallback', failed)
+        self.assertEqual(client.create.call_count, 1)
+        write_json(routing, {**current, 'tts': model_tasks.ELEVENLABS_V2})
+        other = run.with_name('other-locale')
+        other.mkdir()
+        (other / 'source.mp4').write_bytes((run / 'source.mp4').read_bytes())
+        write_json(other / 'run.json', read_json(run / 'run.json'))
+        write_json(other / 'inputs/request.json', {'target_language': 'de'})
+        write_json(other / 'analysis/inventory.json', {'speech_segments': [
+            {'id': 'speech', 'target_text': 'Guten Tag.', 'caption_policy': 'none',
+             'caption_ids': [], 'caption_reason': 'Fixture has no source captions.'}]})
+        second = tts_packet(other, voice, .01)
+        self.assertEqual(second['model'], model_tasks.ELEVENLABS_V3)
+        model_tasks.submit(other, second['packet'], client)
+        self.assertEqual(budgets.for_run(other)['id'], budget['id'])
+        self.assertEqual([call.args[0]['model'] for call in client.create.call_args_list],
+                         [model_tasks.ELEVENLABS_V3, model_tasks.ELEVENLABS_V3])
 
     def test_tts_packet_reports_partial_backup_coverage_before_dispatch(self):
         run, _, _, client, voice = self._tts_production_fixture(frozen=False)
@@ -267,6 +281,8 @@ class ModelRoutingTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
+        write_json(root / 'config/model-routing.json',
+                   {**policy(), 'tts': model_tasks.GEMINI_FLASH_TTS, 'tts_paused': []})
         run = root / 'runs' / 'fixture'
         run.mkdir(parents=True)
         source = run / 'source.mp4'
@@ -332,6 +348,69 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertIsNone(reservations[original_job]['actual_credits'])
         self.assertEqual(reservations[first['job']]['actual_credits'], 0)
         self.assertEqual(reservations[second['job']]['reserved_credits'], 12)
+
+    def test_paid_short_tts_waits_for_billing_then_resumes_only_the_missing_line(self):
+        run, _, budget, client, voice = self._tts_production_fixture()
+        packet = tts_packet(run, 'Kore', 3, ['opening'],
+                            {model_tasks.ELEVENLABS_V3: {'opening': voice}})['packet']
+        client.create.side_effect = ['original-task', 'backup-task']
+        primary = model_tasks.submit(run, packet, client)['job']
+        write_json(run.parent.parent / 'config/model-routing.json', policy())
+        replacement = tts_packet(run, voice, .01, ['opening'])['packet']
+        with self.assertRaisesRegex(WorkflowError, 'Reconcile the existing Gemini TTS task'):
+            model_tasks.submit(run, replacement, client)
+        client.create.assert_called_once()
+        short_status = {'state': 'success', 'resultJson': {'resultUrls': ['https://example.invalid/short.wav']}}
+        client.status.return_value = short_status
+
+        def download(url, destination):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(destination), 'wb') as audio_file:
+                audio_file.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                audio_file.writeframes(b'\x00\x10\x00\xf0' * (240 if url.endswith('/short.wav') else 8000))
+
+        with patch.object(model_tasks, 'download', side_effect=download):
+            unknown = workflow.poll(run, primary, client=client, auto_tts_fallback=True)
+            self.assertEqual(unknown['state'], 'response_invalid')
+            self.assertNotIn('tts_fallback', unknown)
+            self.assertIsNone(budgets.for_run(run)['reservations'][primary]['actual_credits'])
+            with self.assertRaisesRegex(WorkflowError, 'Reconcile the existing Gemini TTS task'):
+                model_tasks.submit(run, replacement, client)
+            client.create.assert_called_once()
+
+            client.status.return_value = {**short_status, 'creditsConsumed': .12}
+            inspected = workflow.poll(run, primary, client=client)
+            self.assertEqual(inspected['error'], 'tts_audio_too_short')
+            self.assertIsNone(inspected['result'])
+            self.assertEqual(inspected['tts_fallback']['model'], model_tasks.ELEVENLABS_V3)
+            client.create.assert_called_once()
+
+            recovered = workflow.poll(run, primary, client=client, auto_tts_fallback=True)
+            backup = recovered['automatic_tts_fallback'][0]
+            self.assertTrue(recovered['new_paid_submission'])
+            self.assertEqual((backup['speech_ids'], backup['task_id']), (['opening'], 'backup-task'))
+            self.assertEqual(client.create.call_args.args[0]['input']['dialogue'],
+                             [{'text': 'مرحبًا.', 'voice': voice}])
+            repeated = workflow.poll(run, primary, client=client, auto_tts_fallback=True)
+            self.assertEqual(repeated['automatic_tts_fallback'][0]['job'], backup['job'])
+            self.assertFalse(repeated['new_paid_submission'])
+            self.assertEqual(client.create.call_count, 2)
+            self.assertEqual(client.status.call_count, 2)
+            self.assertTrue((run / inspected['result_manifest']).is_file())
+            self.assertEqual(read_json(run / f'jobs/{primary}.json')['provider_state'], 'success')
+
+            client.status.return_value = {'state': 'success', 'creditsConsumed': .08,
+                                          'resultJson': {'resultUrls': ['https://example.invalid/backup.wav']}}
+            usable = workflow.poll(run, backup['job'], client=client, auto_tts_fallback=True)
+            self.assertEqual(usable['state'], 'success')
+            self.assertTrue((run / usable['result']).is_file())
+            completed = workflow.poll(run, primary, client=client, auto_tts_fallback=True)
+            self.assertEqual(completed['automatic_tts_fallback'][0]['result'], usable['result'])
+            self.assertEqual(client.create.call_count, 2)
+            updated_budget = budgets.for_run(run)
+            self.assertEqual(updated_budget['id'], budget['id'])
+            self.assertEqual(updated_budget['reservations'][primary]['actual_credits'], .12)
+            self.assertEqual(updated_budget['reservations'][backup['job']]['actual_credits'], .08)
 
     def test_production_tts_leaves_unplanned_voices_and_overlapping_unknown_requests_for_recovery(self):
         run, packet, _, client, voice = self._tts_production_fixture(frozen=False)

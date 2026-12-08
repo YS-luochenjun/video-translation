@@ -134,12 +134,18 @@ def level(value):
     return round(20 * math.log10(max(value, 1 / 32768)), 2)
 
 
-def inspect(path):
+def obviously_short_speech(text, duration):
+    return duration < .15 and sum(character.isalnum() for character in text) >= 4
+
+
+def inspect(path, *, allow_empty=False):
     raw = json.loads(media.command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", path]).stdout)
     streams = [item for item in raw["streams"] if item["codec_type"] == "audio"]
     if not streams:
         return {"has_track": False, "audible_signal": False, "duration": 0, "windows": []}, array.array("h")
     samples = decode(path)
+    if not samples and allow_empty:
+        return {"has_track": True, "audible_signal": False, "duration": 0, "windows": []}, samples
     require(bool(samples), "Audio stream is empty")
     peak = max(abs(value) for value in samples) / 32768
     rms = math.sqrt(sum(value * value for value in samples) / len(samples)) / 32768

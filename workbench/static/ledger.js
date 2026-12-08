@@ -59,21 +59,18 @@ window.LedgerUI = (() => {
     const slots=limit==null ? `${occupied} 个已占用 · 无上限` : `已占 ${occupied}/${limit} · 剩余 ${available}`;
     const queueSummary=queue ? `排队 ${queue.waiting} · 可派发 ${queue.ready}` : '排队数据待同步';
     details.innerHTML=`<summary><span class="ledger-capacity-line"><strong>制作并发</strong><span>${slots}</span><span>${queueSummary}</span></span></summary>
-      <p class="quiet">每部原片的所有语种共用一个名额。预约和待核对建聊也计入占用。</p>
+      <p class="quiet">每部原片的所有语种共用一个名额。预约和待核对建聊也计入占用。排队仅统计本项目已承接的进行中多原片需求。</p>
       ${queue?.preparing?`<p class="quiet">${queue.preparing} 部原片待准备或核对。</p>`:''}
       ${queue?.legacy_requirements?`<p class="quiet">${queue.legacy_requirements} 条旧需求使用共享会话，待按原记录核对。</p>`:''}
       ${queue?.sources.length?`<ul>${queue.sources.map(source=>`<li>${h(source.code)} · 原片 ${source.video_index} · ${queueLabels[source.state]}</li>`).join('')}</ul>`:''}
-      <p class="quiet">基于本地名额记录及最近巡检的待派发清单 · ${dt(capacity.observed_at)}</p>`;
+      <p class="quiet">基于本地名额记录及已承接需求的剩余原片 · ${dt(capacity.observed_at)}</p>`;
   }
 
   function renderDailyProduction(production) {
     const panel=el('ledger-daily-production');
     const days=production?.days || [];
-    const zone=production?.timezone === 'Asia/Shanghai' ? '北京时间' :
-      production?.timezone === 'America/Los_Angeles' ? '洛杉矶时间' : production?.timezone;
     panel.innerHTML=`<summary><strong>每日制作视频数</strong>${days.length ? ` · 今日 ${h(days[0].count)} 个` : ''}</summary>
-      <ul class="ledger-daily-counts">${days.map(day=>`<li><time datetime="${h(day.date)}">${h(day.date.slice(5))}</time><strong>${h(day.count)} 个</strong></li>`).join('')}</ul>
-      <p class="quiet">${h(zone || '')} · 每条原片的每个语言版本按首次成片计 1 个，不含复用或重复返工。</p>`;
+      <ul class="ledger-daily-counts">${days.map(day=>`<li><time datetime="${h(day.date)}">${h(day.date.slice(5))}</time><strong>${h(day.count)} 个</strong></li>`).join('')}</ul>`;
   }
 
   function show(page,id='') {

@@ -39,6 +39,50 @@ def _activity(path):
     return max([path.stat().st_mtime, *(p.stat().st_mtime for p in files(path))])
 
 
+def _closed_activity(root, run, rows, marker, cutoff):
+    if _activity(run) <= cutoff:
+        return True
+    receipt_path = run / 'outputs/external-submission.json'
+    if run.stat().st_mtime > cutoff or any(
+            path.stat().st_mtime > cutoff and path != receipt_path for path in files(run)):
+        return False
+    records = dict(rows)
+    receipt = records.get(receipt_path.relative_to(root).as_posix(), {})
+    binding = records.get((run / 'inputs/fireplay.json').relative_to(root).as_posix(), {})
+    request = records.get((run / 'inputs/request.json').relative_to(root).as_posix(), {})
+    try:
+        from .fireplay_submission import _canonical_materials, _held_material
+        digest = marker['video_sha256']
+        code = binding['code']
+        video_index = binding['video_index']
+        expected = f'state/fireplay/{code}/return-{video_index}.json'
+        if (receipt['provider'] != 'Fireplay' or receipt['status'] != 'bound_verified'
+                or receipt['video_sha256'] != digest or receipt['outbox'] != expected
+                or receipt['requirement_id'] != binding['requirement_id']):
+            return False
+        outbox = read_json(inside(root, expected))
+        bind = outbox['operations']['bind']
+        current = read_json(inside(root, f'state/fireplay/{code}/request.json'))
+        video = next(item for item in current['videos'] if item['index'] == video_index)
+        if (outbox['requirement_id'] != binding['requirement_id']
+                or outbox['content_version'] != binding['content_version']
+                or outbox['video_index'] != video_index
+                or current['code'] != code
+                or current['requirement_id'] != binding['requirement_id']
+                or current['content_version'] != binding['content_version']
+                or run.name not in video['members']
+                or request['target_language'] not in video['targets']
+                or video['source']['sha256'] != records[(run / 'run.json').relative_to(root).as_posix()]['source_sha256']
+                or bind['receipt_sha256'] != receipt['binding_receipt']):
+            return False
+        return any(item['sha256'] == digest and item['material_id'] == receipt['material_id']
+                   and item['locale'] == request['target_language']
+                   and not _held_material(video, item, root, code)
+                   for item in _canonical_materials(outbox, require_bound_ids=True))
+    except (OSError, WorkflowError, ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration):
+        return False
+
+
 def _age(now, stamp):
     return (now.timestamp() - stamp) / 86400
 
@@ -263,7 +307,8 @@ def select(root, maintenance, pinned_runs, pinned_sources, now, *, closed_only=F
                                               pinned_sources, delivered)):
                 candidates[name] = 'retired_experiment'
                 continue
-        if marker and _activity(run) <= closed_path.stat().st_mtime:
+        if (marker and resumed_ns <= closed_path.stat().st_mtime_ns
+                and _closed_activity(root, run, rows, marker, closed_path.stat().st_mtime)):
             if marker.get('video_sha256') and delivery.get('sha256') == marker['video_sha256']:
                 hours = maintenance.get('closed_run_retention_hours', 24)
                 closed_at = stamp if stamp is not None else _activity(run)

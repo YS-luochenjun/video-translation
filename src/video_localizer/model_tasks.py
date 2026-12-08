@@ -25,6 +25,14 @@ def tts_language_code(locale):
     return locale.replace('_', '-').split('-', 1)[0].lower()
 
 
+def tts_input_text(model, inputs):
+    if model in GEMINI_TTS_MODELS:
+        return ''.join(turn['text'] for turn in inputs['dialogue_turns'])
+    if model == ELEVENLABS_V3:
+        return ''.join(turn['text'] for turn in inputs['dialogue'])
+    return inputs['text']
+
+
 def elevenlabs_estimate(route, texts):
     characters = sum(len(text.encode('utf-16-le')) // 2 for text in texts)
     return max(.01, route.get('minimum_reservation', 0), characters * (route['credits_per_1000'] / 1000))
@@ -150,9 +158,7 @@ def packet(run, relative):
         require(isinstance(ids, list) and bool(ids) and len(ids) == len(set(ids)), 'TTS needs ordered unique speech_ids from the final script')
         speeches = {item['id']: item for item in inventory.get('speech_segments', [])}
         require(all(key in speeches for key in ids), 'TTS speech_ids not found in final script')
-        actual_text = (''.join(turn['text'] for turn in inputs['dialogue_turns']) if model in GEMINI_TTS_MODELS
-                       else ''.join(turn['text'] for turn in inputs['dialogue']) if model == ELEVENLABS_V3
-                       else inputs['text'])
+        actual_text = tts_input_text(model, inputs)
         require(normalized(actual_text) == normalized(''.join(speeches[key]['target_text'] for key in ids)),
                 'TTS copy differs from final speech script')
         validate_spoken_copy(inventory, [speeches[key] for key in ids])
@@ -190,6 +196,8 @@ def packet(run, relative):
 def _authorize_dispatch(run, data):
     from .model_routing import policy, require_remote_task
     model = data['payload']['model']
+    if data.get('tts_fallback_source_packet'):
+        require(data.get('model_authorization'), 'TTS recovery needs its original request-bound authorization')
     require_remote_task(model, run=run, authorization=data.get('model_authorization'))
     if model not in (ELEVENLABS_V2, ELEVENLABS_V3):
         return
@@ -201,9 +209,31 @@ def _authorize_dispatch(run, data):
     require(language in route['language_codes'].split()
             and inputs.get('language_code') in (language, locale),
             'ElevenLabs language must match a supported target request')
+    voices = [turn['voice'] for turn in inputs['dialogue']] if model == ELEVENLABS_V3 else [inputs['voice']]
+    require(all(re.fullmatch(r'[A-Za-z0-9]{20}', voice) for voice in voices),
+            'Use a verified ElevenLabs voice ID for every selected speech line')
     texts = [turn['text'] for turn in inputs['dialogue']] if model == ELEVENLABS_V3 else [inputs['text']]
     require(data['estimated_credits'] >= elevenlabs_estimate(route, texts),
             'Reserve the configured ElevenLabs character price')
+
+
+def _reconcile_paused_tts(run, data, jobs):
+    from .model_routing import policy
+    from .workflow import pending_poll
+    paused = set(policy(run.parent.parent).get('tts_paused', []))
+    selected = set(data['speech_ids'])
+    for job in jobs:
+        if job.get('model') not in paused:
+            continue
+        state = job.get('state')
+        if not (pending_poll(job) or state in ('ambiguous', 'submitting')
+                or (state == 'response_invalid' and job.get('credits_consumed') is None)):
+            continue
+        path = inside(run, job['packet']) if job.get('packet') else None
+        previous = read_json(path) if path and path.is_file() else {}
+        previous_ids = previous.get('speech_ids')
+        require(previous_ids and selected.isdisjoint(previous_ids),
+                'Reconcile the existing Gemini TTS task and billing for these lines before submitting replacement audio')
 
 
 def _authorized_rate_limit_retry(run, job):
@@ -218,7 +248,7 @@ def _authorized_rate_limit_retry(run, job):
 def _tts_fallback_hint(run, data, job):
     from .tts_recovery import tts_recovery_model
     request_path = run / 'inputs/request.json'
-    if job.get('state') not in ('fail', 'failed') or not request_path.is_file():
+    if not request_path.is_file():
         return None
     request = read_json(request_path)
     fallback = tts_recovery_model(run.parent.parent, job, locale=request.get('target_language'))
@@ -298,10 +328,16 @@ def submit(run, relative, client=None, retry_failed=False, retry_upload=False):
                                  run=run, authorization=data.get('model_authorization'))
         limits = execution_limits(run)
         jobs = [read_json(p) for p in (run / 'jobs').glob('*.json')]
+        primary_tts = data['payload']['model'] in TTS_MODELS and not data.get('tts_fallback_source_packet')
+        if primary_tts:
+            _reconcile_paused_tts(run, data, jobs)
         require(len(jobs) < limits['max_paid_jobs_per_run'], 'Paid job budget reached')
         require(sum(reserved_credits(job, limits['max_estimated_credits_per_run']) for job in jobs) + data['estimated_credits'] <= limits['max_estimated_credits_per_run'], 'Estimated credit budget reached')
         from .batches import reserve
-        batch_budget = reserve(run, digest, data['estimated_credits'])
+        options = {}
+        if primary_tts:
+            options['tts_model'] = data['payload']['model']
+        batch_budget = reserve(run, digest, data['estimated_credits'], **options)
         job = {'id': digest, 'kind': 'audio_task', 'plan_id': 'audio:' + digest[:16], 'segment': 'audio-model',
                'packet': relative, 'packet_sha256': digest, 'source_sha256': data['source_sha256'],
                'model': data['payload']['model'], 'purpose': data['purpose'], 'state': 'preparing',
@@ -309,6 +345,8 @@ def submit(run, relative, client=None, retry_failed=False, retry_upload=False):
                'task_result_kind': 'video' if data['payload']['model'] in VIDEO_MODELS else 'audio',
                'execution_limits': {key: limits[key] for key in ('max_paid_jobs_per_run', 'max_estimated_credits_per_run')}}
         job['batch_budget'] = batch_budget
+        if options.get('tts_model') in (ELEVENLABS_V3, ELEVENLABS_V2):
+            job['tts_request_primary'] = True
         if data.get('model_authorization'):
             job['model_authorization'] = data['model_authorization']
         if retry_failed:
@@ -337,8 +375,9 @@ def submit(run, relative, client=None, retry_failed=False, retry_upload=False):
                     payload['input'][key] = [uploaded[v.split(':', 1)[1]] if isinstance(v, str) and v.startswith('ASSET:') else v for v in value]
             job['state'] = 'submitting'
             write_json(path, job)
-            job['task_id'] = (client.create(payload, run=run, model_authorization=data['model_authorization'])
-                              if data.get('model_authorization') else client.create(payload))
+            job['task_id'] = (client.create(payload, run=run, model_authorization=data.get('model_authorization'))
+                              if data.get('model_authorization') or data['payload']['model'] in TTS_MODELS
+                              else client.create(payload))
             job['state'] = 'submitted'
         except ApiError as exc:
             submitted = job['state'] == 'submitting'
@@ -389,8 +428,9 @@ def _resume_undispatched(run, data, job, path, client, retry_upload=False):
                                         and v.startswith('ASSET:') else v for v in value]
         job['state'] = 'submitting'
         write_json(path, job)
-        job['task_id'] = (client.create(payload, run=run, model_authorization=data['model_authorization'])
-                          if data.get('model_authorization') else client.create(payload))
+        job['task_id'] = (client.create(payload, run=run, model_authorization=data.get('model_authorization'))
+                          if data.get('model_authorization') or data['payload']['model'] in TTS_MODELS
+                          else client.create(payload))
         job['state'] = 'submitted'
         job.pop('error', None)
     except ApiError as exc:
@@ -411,6 +451,7 @@ def _resume_undispatched(run, data, job, path, client, retry_upload=False):
 def collect(run, job, urls):
     """Keep every returned stem, its original name, signal report and content hash."""
     records = []
+    is_tts = job.get('model') in TTS_MODELS
     for index, url in enumerate(urls):
         name = unquote(Path(urlparse(url).path).name)
         suffix = Path(name).suffix.lower()
@@ -422,13 +463,33 @@ def collect(run, job, urls):
         if suffix == '.json':
             require(isinstance(read_json(destination), (dict, list)), 'Invalid TTS alignment JSON')
         else:
-            report, _ = audio.inspect(destination)
-            require(report['has_track'] and report['audible_signal'], 'Audio model result is missing or silent')
+            report, _ = audio.inspect(destination, allow_empty=is_tts)
             record['signal'] = report
+            audible = report['has_track'] and report['audible_signal']
+            if not is_tts:
+                require(audible, 'Audio model result is missing or silent')
+            elif not audible:
+                record['validation_error'] = 'tts_silent'
+            elif report['duration'] < .15 and job.get('packet'):
+                packet_data = read_json(inside(run, job['packet']))
+                text = tts_input_text(job['model'], packet_data['payload']['input'])
+                if audio.obviously_short_speech(text, report['duration']):
+                    record['validation_error'] = 'tts_audio_too_short'
         records.append(record)
     require(any('signal' in record for record in records), 'No audio result returned')
     manifest = run / 'outputs/audio-models' / job['id'] / 'manifest.json'
     write_json(manifest, {'task_id': job['task_id'], 'source_sha256': job['source_sha256'], 'model': job['model'], 'results': records})
-    first = next(record for record in records if 'signal' in record)
-    job.update({'result': first['path'], 'result_sha256': first['sha256'], 'results': records,
-                'result_manifest': manifest.relative_to(run).as_posix(), 'result_manifest_sha256': file_hash(manifest)})
+    job.update(results=records, result_manifest=manifest.relative_to(run).as_posix(),
+               result_manifest_sha256=file_hash(manifest))
+    first = next((record for record in records if 'signal' in record and 'validation_error' not in record), None)
+    if first is None:
+        job.pop('result', None)
+        job.pop('result_sha256', None)
+        job.update(state='response_invalid', provider_state='success',
+                   error=', '.join(dict.fromkeys(record['validation_error'] for record in records
+                                                if 'validation_error' in record)))
+    else:
+        if job.get('provider_state') == 'success':
+            job.pop('provider_state')
+            job.pop('error', None)
+        job.update(result=first['path'], result_sha256=first['sha256'])

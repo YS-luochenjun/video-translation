@@ -1,9 +1,10 @@
 import tempfile
 import unittest
+import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from video_localizer import batches, cli, work_packet, knowledge, plan_inputs, workflow
+from video_localizer import batches, cli, work_packet, knowledge, model_tasks, plan_inputs, workflow
 from video_localizer.common import WorkflowError, file_hash, read_json, write_json
 
 
@@ -20,6 +21,56 @@ class ProductionRecoveryTests(unittest.TestCase):
         self.inventory = {'coverage': {k: {'status': 'reviewed'} for k in ('visual', 'speech', 'timeline')},
                           'shots': [{'id': 's001', 'prepared_video': {'path': 'master.mkv'}}]}
         write_json(self.run / 'analysis/inventory.json', self.inventory)
+
+    def test_tts_poll_keeps_paid_receipts_and_rejects_unusable_takes(self):
+        client = Mock()
+        client.status.return_value = {'state': 'success', 'creditsConsumed': .12,
+                                      'resultJson': {'resultUrls': ['https://example.invalid/take.wav']}}
+        cases = (
+            ('truncated', 'Read the whole sentence.', .03, True, 'tts_audio_too_short'),
+            ('empty', 'Read the whole sentence.', 0, False, 'tts_silent'),
+            ('silent', 'Read the whole sentence.', 1.4, False, 'tts_silent'),
+            ('normal_duration', 'Read the whole sentence.', 1.4, True, None),
+            ('interjection', 'Ah!', .12, True, None),
+        )
+        for index, (name, text, duration, audible, error) in enumerate(cases, 1):
+            with self.subTest(name=name):
+                job_id = f'{index:064x}'
+                model = model_tasks.GEMINI_FLASH_TTS
+                packet = {'payload': {'model': model, 'input': {'dialogue_turns': [{'text': text}]}},
+                          'speech_ids': ['sp01']}
+                write_json(self.run / f'inputs/{name}.json', packet)
+                path = self.run / 'jobs' / f'{job_id}.json'
+                write_json(path, {'id': job_id, 'kind': 'audio_task', 'model': model,
+                                  'task_result_kind': 'audio', 'state': 'submitted',
+                                  'task_id': name, 'packet': f'inputs/{name}.json',
+                                  'source_sha256': file_hash(self.run / 'source.mp4')})
+                result_path = self.run / 'outputs/audio-models' / job_id / '00.wav'
+                result_path.parent.mkdir(parents=True)
+                with wave.open(str(result_path), 'wb') as audio_file:
+                    audio_file.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                    frame_pair = b'\x00\x10\x00\xf0' if audible else b'\x00\x00\x00\x00'
+                    audio_file.writeframes(frame_pair * round(8000 * duration))
+                result = workflow.poll(self.run, job_id, 45, client, auto_tts_fallback=True)
+                job = read_json(path)
+                manifest = read_json(self.run / job['result_manifest'])
+                self.assertEqual(manifest['results'][0]['sha256'], file_hash(result_path))
+                self.assertEqual(manifest['results'][0]['signal']['duration'], duration)
+                self.assertEqual(result['credits_consumed'], .12)
+                self.assertFalse(workflow.pending_poll(job))
+                if error:
+                    self.assertEqual(result['state'], 'response_invalid')
+                    self.assertEqual(result['provider_state'], 'success')
+                    self.assertEqual(result['error'], error)
+                    self.assertIsNone(result['result'])
+                    self.assertEqual(result['result_manifest'], job['result_manifest'])
+                    self.assertEqual(manifest['results'][0]['validation_error'], error)
+                    self.assertEqual(workflow.reserved_credits(job, 10), .12)
+                else:
+                    self.assertEqual(result['state'], 'success')
+                    self.assertEqual(self.run / result['result'], result_path)
+        self.assertEqual(client.status.call_count, len(cases))
+        client.create.assert_not_called()
 
     def test_unreleased_master_resumes_review_instead_of_restarting_source(self):
         with patch('video_localizer.prepared.verify_for_production', side_effect=WorkflowError('unapproved master')):

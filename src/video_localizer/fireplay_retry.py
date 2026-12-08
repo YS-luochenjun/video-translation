@@ -4,7 +4,38 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .common import ROOT, file_hash, inside, lock, read_json, require, utc_now, write_json
+from .common import ROOT, WorkflowError, file_hash, inside, lock, read_json, require, utc_now, write_json
+
+
+def _upload_readback(spec, operation):
+    checkpoint = operation['presign']
+    check = spec.get('reconciliation')
+    require(isinstance(check, dict) and check.get('http_method') == 'GET'
+            and check.get('url') == checkpoint['publicUrl']
+            and check.get('resource_id') == checkpoint['resourceId']
+            and type(check.get('upload_attempt')) is int
+            and check['upload_attempt'] == checkpoint['upload_attempt'],
+            'Read back the exact saved presign resource and upload attempt before retrying')
+    checked_at = check.get('checked_at')
+    require(isinstance(checked_at, str), 'Record when the original resource was read back')
+    try:
+        checked_at = datetime.fromisoformat(checked_at.replace('Z', '+00:00'))
+    except ValueError as exc:
+        raise WorkflowError('Invalid timestamp for the original resource read-back') from exc
+    require(checked_at.tzinfo is not None and checked_at >= datetime.fromisoformat(operation['dispatched_at']),
+            'The original resource read-back must belong to the current upload attempt')
+    status, completed = check.get('http_status'), check.get('completed')
+    size, digest = check.get('bytes'), check.get('sha256')
+    require('http_status' in check and type(completed) is bool
+            and (status is None and not completed or type(status) is int and 100 <= status <= 599)
+            and (size is None or type(size) is int and size >= 0)
+            and (digest is None or isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest))
+            and (not completed or status != 200 or size is not None and digest is not None),
+            'Record the actual HTTP result and byte/hash evidence from the presign read-back')
+    require(not (status == 200 and completed and size == checkpoint['bytes'] and digest == checkpoint['sha256']),
+            'The original resource matches the frozen video; record the successful GET with fireplay-receipt')
+    return {field: check[field] for field in ('upload_attempt', 'resource_id', 'url', 'http_method',
+                                               'http_status', 'completed', 'bytes', 'sha256', 'checked_at') if field in check}
 
 
 def retry_upload(code, locale, spec, execute=False, root=ROOT, index=1):
@@ -15,10 +46,7 @@ def retry_upload(code, locale, spec, execute=False, root=ROOT, index=1):
     policy = read_json(policy_file).get('completion', {}).get('upload_timeout_retry', {}) if policy_file.exists() else {}
     authority = spec.get('authority') or policy
     require(authority.get('authority') == 'user' and authority.get('authorization_ref') and authority.get('source_quote'),
-            'Timeout re-upload needs an explicit user instruction or standing policy')
-    evidence = inside(root, spec['timeout_evidence'])
-    require(evidence.is_file() and re.search(r'timeout|timed.?out|超时', evidence.read_text(encoding='utf-8'), re.I),
-            'Re-upload requires the actual timeout observation; an in-flight unknown is not enough')
+            'Re-upload needs an explicit user instruction or standing policy')
     folder = fireplay._folder(code, root)
     path = folder / f'return-{index}.json'
     with lock(folder / 'request.lock'):
@@ -33,7 +61,7 @@ def retry_upload(code, locale, spec, execute=False, root=ROOT, index=1):
         require(outbox['operations'].get('bind', {}).get('state') != 'unknown', 'Reconcile an in-flight binding before re-upload')
         require(file_hash(inside(root, package['file'])) == package['sha256'] and
                 file_hash(inside(root, package['package']) / 'manifest.json') == package['manifest_sha256'],
-                'Reviewed package changed before timeout re-upload')
+                'Reviewed package changed before re-upload')
         attempts = outbox.get('upload_attempts', {}).get(key, [])
         limit = policy.get('max_additional_attempts', 2)
         require(type(limit) is int and 0 < limit <= 2, 'Invalid automatic upload retry limit')
@@ -46,12 +74,37 @@ def retry_upload(code, locale, spec, execute=False, root=ROOT, index=1):
                                   'video_sha256': package['sha256'], 'attempt': len(attempts) + 2}
                     and operation.get('attempt') == len(attempts) + 1,
                     'Upload retry limit reached; preserve the unresolved gap unless a new, exact one-time user grant applies')
-        require(not any(a['timeout_evidence'] == spec['timeout_evidence'] and a['timeout_sha256'] == file_hash(evidence)
-                        for a in attempts), 'Record a new timeout observation for each attempt')
+        checkpoint = operation.get('presign')
+        unstarted = 'unstarted_put_evidence' in spec
+        if unstarted:
+            evidence_key, hash_key, receipt_kind = 'unstarted_put_evidence', 'unstarted_put_sha256', 'unstarted-put'
+            require(checkpoint and 'timeout_evidence' not in spec,
+                    'Unstarted PUT recovery requires a saved presign and its own evidence')
+            evidence = inside(root, spec[evidence_key])
+            require(evidence.is_file(), 'Save the observation that PUT was not dispatched')
+            observation = read_json(evidence)
+            require(isinstance(observation, dict) and observation.get('put_dispatched') is False
+                    and type(observation.get('upload_attempt')) is int
+                    and observation['upload_attempt'] == checkpoint['upload_attempt']
+                    and observation.get('resource_id') == checkpoint['resourceId'],
+                    'Record that PUT was not dispatched for the current presign resource and attempt')
+        else:
+            evidence_key, hash_key, receipt_kind = 'timeout_evidence', 'timeout_sha256', 'timeout'
+            evidence = inside(root, spec.get(evidence_key, ''))
+            require(evidence.is_file() and re.search(r'timeout|timed.?out|超时', evidence.read_text(encoding='utf-8'), re.I),
+                    'Re-upload requires the actual timeout observation; an in-flight unknown is not enough')
+        evidence_hash = file_hash(evidence)
+        require(not any(attempt.get(evidence_key) == spec[evidence_key] and attempt.get(hash_key) == evidence_hash
+                        for attempt in attempts), f'Record a new {receipt_kind} observation for each attempt')
         record = {'locale': locale, 'operation_id': key, 'next_attempt': len(attempts) + 2,
                   'previous_operation': operation, 'authority': authority,
-                  'timeout_evidence': spec['timeout_evidence'], 'timeout_sha256': file_hash(evidence),
+                  evidence_key: spec[evidence_key], hash_key: evidence_hash,
                   'video_sha256': package['sha256'], 'recorded_at': utc_now()}
+        if checkpoint:
+            record['reconciliation'] = _upload_readback(spec, operation)
+            if unstarted:
+                require(record['reconciliation']['http_status'] == 404,
+                        'Unstarted PUT recovery requires HTTP 404 from the original resource')
         if len(attempts) >= limit:
             record['one_time_retry'] = grant
         if execute:
@@ -65,7 +118,7 @@ def retry_upload(code, locale, spec, execute=False, root=ROOT, index=1):
             outbox['state'] = 'ready'
             if locale not in outbox['pending_locales']:
                 outbox['pending_locales'].append(locale)
-            write_json(folder / 'receipts' / f'{index}-{key}-timeout-attempt-{attempt_number}.json', record)
+            write_json(folder / 'receipts' / f'{index}-{key}-{receipt_kind}-attempt-{attempt_number}.json', record)
             write_json(path, outbox)
         return {'state': 'retry_prepared' if execute else 'preview', 'record': record,
                 'external_call_executed': False, 'next': 'Use fireplay-dispatch once for the new attempt; keep all previous unknown receipts'}
@@ -122,11 +175,20 @@ def retry_import(code, locale, spec, execute=False, root=ROOT, index=1):
                     'Reuse or verify the known Fireplay material before retrying import')
         serialized = json.dumps(response, ensure_ascii=False)
         transient = '|'.join(str(status) for status in policy['transient_http_statuses'])
-        require(bool(re.search(
+        check = spec.get('reconciliation', {})
+        confirmed_resource = (
+            response.get('error_code') == 'MCP_R2_VIDEO_HEAD_FAILED'
+            and check.get('resource_get') == {
+                'url': upload['publicUrl'], 'http_status': 200, 'video_sha256': package['sha256'],
+            }
+            and isinstance(check.get('evidence'), list)
+            and any(isinstance(evidence, dict) and evidence.get('sha256') == package['sha256']
+                    for evidence in check['evidence'])
+        )
+        require(confirmed_resource or bool(re.search(
             rf'(?i)(?:\bHTTP(?:\s+status)?\s+|"(?:status|statusCode|http_status|code)"\s*:\s*"?)'
             rf'(?:{transient})\b|\b(?:timeout|timed out)\b|超时', serialized)),
             'Original import needs an observed transient Fireplay failure')
-        check = spec.get('reconciliation', {})
         require(check.get('original_operation') == original['id']
                 and check.get('resource_id') == upload['resourceId']
                 and check.get('video_sha256') == package['sha256']
